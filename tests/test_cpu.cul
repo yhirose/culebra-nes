@@ -1,0 +1,70 @@
+# CPU: nestest.log との照合（docs/06）
+
+import roms from './roms.cul'
+import cart from '../nes/cartridge.cul'
+import mapper from '../nes/mapper.cul'
+import bus_mod from '../nes/bus.cul'
+import cpu_mod from '../nes/cpu.cul'
+
+fn make_cpu(path) {
+  let c = cart.load_ines(path)
+  let bus = bus_mod.Bus(mapper.create(c))
+  let cpu = cpu_mod.CPU(bus)
+  cpu.reset()
+  (cpu, bus)
+}
+
+@test
+fn reset_reads_vector() {
+  let (cpu, bus) = make_cpu(roms.rom('nestest.nes'))
+  assert_eq(cpu.pc, bus.read(0xFFFC) | bus.read(0xFFFD) << 8)
+  assert_eq(cpu.s, 0xFD)
+  assert_eq(cpu.p, 0x24)
+  assert_eq(cpu.total_cycles, 7)
+}
+
+# nestest の自動テストモード（$C000 から開始）を 8991 命令トレースし、公式ログと
+# 1 行ずつ突き合わせる。末尾の APU レジスタ（$4000-$4017）を覗く行だけは、
+# 本書のバスがオープンバスを再現しない（0 を返す）ため "= FF" が "= 00" になる。
+@test
+fn nestest_trace_matches_log() {
+  let (cpu, bus) = make_cpu(roms.rom('nestest.nes'))
+  cpu.set_pc(0xC000)
+  cpu.set_total_cycles(7)
+  cpu.enable_trace(true)
+  let expected = FS.read(roms.rom('nestest.log')).lines()
+  mut mismatches = 0
+  for i in 0..8991 {
+    let line = cpu.step_with_trace()
+    let want = expected[i].to_string()
+    if line != want && !want.contains('STA $40') {
+      mismatches += 1
+      assert_eq(line, want, "line {i + 1}") if mismatches == 1
+    }
+  }
+  assert_eq(mismatches, 0)
+  assert_eq(bus.read(0x0002), 0, 'nestest error code $02')
+  assert_eq(bus.read(0x0003), 0, 'nestest error code $03')
+}
+
+@parametrize([
+  (0x69, 0x50, 0x50, 0, 0xA0, 0xC0),  # ADC: 正 + 正 → 負（V=1, N=1）
+  (0x69, 0xFF, 0x01, 0, 0x00, 0x03),  # ADC: 桁あふれ（C=1, Z=1）
+  (0xE9, 0x50, 0xF0, 1, 0x60, 0x00),  # SBC: 借りあり（C=0）
+  (0xE9, 0x50, 0xB0, 1, 0xA0, 0xC0),  # SBC: 正 - 負 → 負（V=1, N=1）
+])
+fn adc_sbc_flags(op, a, m, carry, want_a, want_flags) {
+  let c = cart.Cartridge()
+  c.prg_rom = repeat(0x4000, 0xEA)
+  c.chr_ram = repeat(0x2000, 0)
+  let bus = bus_mod.Bus(mapper.create(c))
+  let cpu = cpu_mod.CPU(bus)
+  cpu.pc = 0x8000
+  c.prg_rom[0] = op
+  c.prg_rom[1] = m
+  cpu.a = a
+  cpu.p = 0x24 | carry
+  assert_eq(cpu.step(), 2)
+  assert_eq(cpu.a, want_a)
+  assert_eq(cpu.p & 0xC3, want_flags)  # N V - - - - Z C
+}

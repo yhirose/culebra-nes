@@ -1,0 +1,98 @@
+# PPU バス（$0000-$3FFF）: CHR/VRAM/パレットの読み書きとミラーリング。docs/08 参照。
+#
+# PPU 側のアドレス空間をまとめた「2 本目のバス」。パターンテーブル（CHR,
+# Mapper へ委譲）／ネームテーブル（VRAM 2KB）／パレット RAM を保持する。
+# CPU 側のシステムバス（Bus）とは別物で、PPU が自分のメモリを読み書きする
+# ための専用バス。
+
+import cart from './cartridge.cul'
+
+class PPUBus {
+  nt_mirroring: Long = -1  # nt_base を計算したときのミラーリング
+  new(.mapper) {
+    self.vram = repeat(2048, 0)  # ネームテーブル 2KB
+    self.pal = repeat(32, 0)
+    self.nt_base = [0, 0, 0, 0]
+  }
+
+  # ネームテーブル 4 枚（$2000/$2400/$2800/$2C00）それぞれが VRAM のどこに
+  # 映っているか。PPU.run が毎ドットの mirror_nt 呼び出しを省くために使う。
+  # ミラーリングが変わったときだけ作り直す。
+  nt_bases() {
+    let m = self.mapper.mirroring()
+    if m != self.nt_mirroring {
+      self.nt_mirroring = m
+      for table in 0..4 {
+        self.nt_base[table] = self.mirror_nt(0x2000 + table * 0x400)
+      }
+    }
+    self.nt_base
+  }
+
+  mirror_nt(addr) {
+    let a = addr & 0x0FFF  # $2000-$2FFF を 0-0xFFF に
+    let table = a >> 10
+    let off = a & 0x3FF
+    let m = self.mapper.mirroring()
+    let phys = cond {
+      m == cart.HORIZONTAL => table >> 1,  # 0,0,1,1
+      m == cart.VERTICAL => table & 1,     # 0,1,0,1
+      m == cart.ONE_SCREEN_LOW => 0,
+      m == cart.ONE_SCREEN_HIGH => 1,
+      _ => table,  # FOUR_SCREEN
+    }
+    phys * 0x400 + off
+  }
+
+  read(addr) {
+    let a = addr & 0x3FFF
+    if a < 0x2000 {
+      self.mapper.ppu_a12(a & 0x1000 != 0)  # CPU が $2007 で読むと A12 も動く（描画中のフェッチは PPU.run が知らせる）
+      return self.mapper.ppu_read(a)        # CHR ROM/RAM
+    }
+    if a < 0x3F00 {
+      return self.vram[self.mirror_nt(a) & 0x07FF]
+    }
+    # パレット
+    mut p = a & 0x1F
+    # $3F10/14/18/1C は $3F00/04/08/0C のミラー
+    if p & 0x13 == 0x10 {
+      p &= 0x0F
+    }
+    self.pal[p]
+  }
+
+  write(addr, v) {
+    let a = addr & 0x3FFF
+    if a < 0x2000 {
+      self.mapper.ppu_write(a, v)
+      return
+    }
+    if a < 0x3F00 {
+      self.vram[self.mirror_nt(a) & 0x07FF] = v
+      return
+    }
+    mut p = a & 0x1F
+    if p & 0x13 == 0x10 {
+      p &= 0x0F
+    }
+    self.pal[p] = v & 0x3F
+  }
+
+  # 描画のカラーマルチプレクサ用：パレット RAM（0-31）を直接引く。
+  palette(i) {
+    self.pal[i & 0x1F]
+  }
+
+  # ===== セーブステート（第 19 章）=====
+  serialize(w) {
+    w.bytes(self.vram)
+    w.bytes(self.pal)
+  }
+  deserialize(r) {
+    r.bytes_into(self.vram)
+    r.bytes_into(self.pal)
+  }
+}
+
+export {PPUBus}

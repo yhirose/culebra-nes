@@ -1,0 +1,50 @@
+# C++ 版（zerobit-lab/nes-from-scratch-code の chapters/ch20_super_mario）との突き合わせ。
+# 値は C++ 版を同じ ROM・同じフレーム数で動かして採った参照値。
+
+import roms from './roms.cul'
+import system from '../nes/system.cul'
+
+# 画面: 指定フレームを描き終えた時点のフレームバッファ（ARGB）の FNV-1a ハッシュ
+@parametrize([
+  ('spritecans.nes', 30, 0xf3bde321),
+  ('01.basics.nes', 60, 0xe8990a62),
+  ('full_palette.nes', 20, 0xe3f94e04),
+])
+fn framebuffer_matches_cpp(name, frames, want) {
+  let sys = system.System(roms.rom(name))
+  for _ in 0..frames {
+    sys.run_frame()
+  }
+  assert_eq("{roms.fb_hash(sys.framebuffer()):08x}", "{want:08x}")
+}
+
+# 音: C++ 版と同じ出力段（非線形ミキサ → 平均化リサンプリング → ローパス）を
+# 通したサンプルの、フレームごとの個数と合計。C++ 版は float、こちらは double
+# で計算するので合計は誤差を許す。
+let SPRITECANS_AUDIO = [
+  (4, 733, 13.666657),
+  (5, 734, 13.665714),
+  (6, 734, 13.668071),
+  (7, 734, 18.878744),
+  (8, 734, 13.717022),
+  (9, 733, 12.094342),
+  (10, 734, 14.722573),
+  (11, 734, 15.509319),
+  (12, 734, 10.485556),
+  (13, 734, 11.113562),
+]
+
+@test
+fn audio_samples_match_cpp() {
+  let sys = system.System(roms.rom('spritecans.nes'))
+  sys.apu.capture_samples = true
+  let got = iota(14).map(fn (_) {
+    sys.run_frame()
+    sys.take_audio()
+  })
+  assert_eq(got[0].size(), 677)
+  for (f, n, sum) in SPRITECANS_AUDIO {
+    assert_eq(got[f].size(), n, "frame {f} sample count")
+    assert_close(got[f].sum(), sum, 1e-3, "frame {f} sample sum")
+  }
+}

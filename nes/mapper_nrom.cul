@@ -1,0 +1,48 @@
+# Mapper 0 (NROM)。docs/13 参照。
+
+import cart from './cartridge.cul'
+
+class NROM {
+  new(.c) {
+    # PRG 16KB のカートは prg_mask で $C000- を $8000- のミラーにする
+    self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
+    c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
+    self.chr = c.chr_rom.empty() ? c.chr_ram : c.chr_rom
+    self.chr_writable = c.chr_rom.empty()
+  }
+
+  cpu_read(a) {
+    let s = cart.sram_read(self.c, a)  # カートリッジ上のセーブ/ワーク RAM
+    if s != nil {
+      return s
+    }
+    if a >= 0x8000 {
+      return self.c.prg_rom[a - 0x8000 & self.prg_mask]  # バンク切替なしの素通しマップ
+    }
+    0
+  }
+  cpu_write(a, v) {
+    cart.sram_write(self.c, a, v)  # 書けるのは SRAM だけ（ROM への write は無視）
+  }
+  ppu_read(a) {
+    self.chr[a & 0x1FFF]  # CHR 8KB も素通しマップ
+  }
+  ppu_write(a, v) {
+    if self.chr_writable {
+      self.chr[a & 0x1FFF] = v  # CHR RAM 型のみ書き込み可
+    }
+  }
+  mirroring() {
+    self.c.mirroring  # ヘッダの固定値のまま
+  }
+
+  irq_pending() {
+    false
+  }
+  clear_irq() {}
+  ppu_a12(level) {}  # A12 を使わないマッパーは何もしない
+  serialize(w) {}
+  deserialize(r) {}
+}
+
+export {NROM}

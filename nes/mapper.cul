@@ -1,0 +1,25 @@
+# マッパーの生成。docs/13-14 参照。
+#
+# C++ 版は抽象クラス Mapper を継承するが、Culebra ではどのマッパーも同じ
+# メソッド群（cpu_read / cpu_write / ppu_read / ppu_write / mirroring /
+# irq_pending / clear_irq / serialize / deserialize）を持つダックタイピングで
+# 同じ役割を果たす。
+
+import nrom from './mapper_nrom.cul'
+import mmc1 from './mapper_mmc1.cul'
+import uxrom from './mapper_uxrom.cul'
+import cnrom from './mapper_cnrom.cul'
+import mmc3 from './mapper_mmc3.cul'
+
+fn create(c) {
+  match c.mapper_id {
+    0 => nrom.NROM(c),
+    1 => mmc1.MMC1(c),
+    2 => uxrom.UxROM(c),
+    3 => cnrom.CNROM(c),
+    4 => mmc3.MMC3(c),
+    id => throw "unsupported mapper {id}",
+  }
+}
+
+export {create}

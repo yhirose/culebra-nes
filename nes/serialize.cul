@@ -1,0 +1,89 @@
+# バイナリ直列化ヘルパ（セーブステート用）。docs/19 参照。
+#
+# C++ 版の wr_pod / rd_pod に相当する。各部品の serialize(w) / deserialize(r)
+# が同じ順序で値を書き・読むことで「書いた順に読めば必ず元に戻る」を保証する。
+# 整数はリトルエンディアンの固定幅で、String.pack / String.unpack を使って
+# バイト列（String）と相互に変換する。配列は 1 回の呼び出しでまとめて変換する
+# （画面 61,440 要素を 1 要素ずつ処理すると、巻き戻しの保存だけで 1 フレーム
+# あたり約 1ms かかる）。
+
+class StateWriter {
+  parts = []  # 書いた順のバイト列の断片。最後に 1 つにつなぐ
+  new() {}
+
+  u8(v) {
+    self.parts.push(String.pack('u8', [v & 0xFF]))
+  }
+  bool(b) {
+    self.parts.push(String.pack('u8', [b ? 1 : 0]))
+  }
+  u16(v) {
+    self.parts.push(String.pack('u16', [v & 0xFFFF]))
+  }
+  u32(v) {
+    self.parts.push(String.pack('u32', [v & 0xFFFFFFFF]))
+  }
+  # int（負になりうる値）と uint64 はどちらも 8 バイトで書く
+  i64(v) {
+    self.parts.push(String.pack('i64', [v]))
+  }
+  # 0-255 の値だけが入った Array（RAM・OAM など）
+  bytes(arr) {
+    self.parts.push(String.pack('u8', arr))
+  }
+  u16s(arr) {
+    self.parts.push(String.pack('u16', arr))
+  }
+  bools(arr) {
+    self.parts.push(String.pack('bool', arr))
+  }
+  to_string() {
+    self.parts.join('')
+  }
+}
+
+class StateReader {
+  data = ''      # 読む対象のバイト列
+  pos: Long = 0  # 次に読む位置（バイト）
+  new(s) {
+    self.data = s
+  }
+
+  # 型 t（幅 width バイト）の値を 1 つ読んで位置を進める
+  one(t, width) {
+    let v = String.unpack(t, self.data, at: self.pos, count: 1)[0]
+    self.pos += width
+    v
+  }
+  u8() {
+    self.one('u8', 1)
+  }
+  bool() {
+    self.one('bool', 1)
+  }
+  u16() {
+    self.one('u16', 2)
+  }
+  u32() {
+    self.one('u32', 4)
+  }
+  i64() {
+    self.one('i64', 8)
+  }
+  # 既存の Array に上書きコピーする（他の部品が同じ Array を共有しているため
+  # 差し替えではなく中身を書き換える）
+  bytes_into(arr) {
+    String.unpack('u8', self.data, at: self.pos, into: arr)
+    self.pos += arr.size()
+  }
+  u16s_into(arr) {
+    String.unpack('u16', self.data, at: self.pos, into: arr)
+    self.pos += arr.size() * 2
+  }
+  bools_into(arr) {
+    String.unpack('bool', self.data, at: self.pos, into: arr)
+    self.pos += arr.size()
+  }
+}
+
+export {StateWriter, StateReader}

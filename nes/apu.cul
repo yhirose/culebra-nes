@@ -1,0 +1,1066 @@
+# APU 実装（第 17 章: 非線形ミキサ + ローパス + 平均化リサンプリング）。docs/15-17 参照。
+#
+# チャンネルの状態遷移（タイマ・音長・エンベロープ・スイープ・フレームカウンタ・
+# DMC・IRQ）は C++ 版をそのまま移植している。
+#
+# 出力段は C++ 版と同じ 44.1kHz のサンプル列（take_samples）で、
+# main.cul は Canvas.pcm_* でこれをそのままストリーム再生する（DMC も含めて
+# 全チャンネルが実波形のまま鳴る）。capture_samples を true にしたときだけ
+# 作るのは、鳴らす予定がないとき（例: ヘッドレスなテスト実行）に毎 CPU
+# サイクルの合成コストを払わないため。
+
+# 音長テーブル。$4003 などの上位 5bit → 音長（half frame = 1/120 秒単位）。
+# 偶数インデックス=音価系列（16分〜全音符・付点・3連×2 テンポ）、
+# 奇数インデックス=線形（値 = インデックス−1。例外: 1 → 最長の 254）。docs/15 参照。
+let LENGTH_TABLE = [
+  10,
+  254,
+  20,
+  2,
+  40,
+  4,
+  80,
+  6,
+  160,
+  8,
+  60,
+  10,
+  14,
+  12,
+  26,
+  14,
+  12,
+  16,
+  24,
+  18,
+  48,
+  20,
+  96,
+  22,
+  192,
+  24,
+  72,
+  26,
+  16,
+  28,
+  32,
+  30,
+]
+let PULSE_DUTY = [
+  [0, 1, 0, 0, 0, 0, 0, 0],  # 12.5%
+  [0, 1, 1, 0, 0, 0, 0, 0],  # 25%
+  [0, 1, 1, 1, 1, 0, 0, 0],  # 50%
+  [1, 0, 0, 1, 1, 1, 1, 1],  # 25% negated
+]
+let TRI_SEQ = [
+  15,
+  14,
+  13,
+  12,
+  11,
+  10,
+  9,
+  8,
+  7,
+  6,
+  5,
+  4,
+  3,
+  2,
+  1,
+  0,
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+]
+let NOISE_PERIOD = [
+  4,
+  8,
+  16,
+  32,
+  64,
+  96,
+  128,
+  160,
+  202,
+  254,
+  380,
+  508,
+  762,
+  1016,
+  2034,
+  4068,
+]
+let DMC_RATE = [
+  428,
+  380,
+  340,
+  320,
+  286,
+  254,
+  226,
+  214,
+  190,
+  160,
+  142,
+  128,
+  106,
+  84,
+  72,
+  54,
+]
+
+# 出力サンプルレート（Hz）。take_samples() はモノラル Float をこのレートで返す
+let SAMPLE_RATE = 44100
+let CPU_HZ = 1789773
+let CPU_PER_SAMPLE = CPU_HZ / to_float(SAMPLE_RATE)  # ≈ 40.58
+
+# 非線形ミキサの表引き版（mix_sample() と同じ式を前計算しただけなので、値は
+# 常に一致する）。run(n) の高速パスが毎 CPU サイクル呼ぶため、割り算を
+# なくして配列参照だけにする。
+#   pulse: 矩形波 2ch の合計(0-30) → 出力
+#   tnd: 三角波(0-15)・ノイズ(0-15)・DMC(0-127) の 3 次元を 1 本の配列に畳んだもの
+#        （tri*16*128 + noise*128 + dmc というだけの添字で、近似ではない）
+let PULSE_TABLE = iota(31).map(|sum| sum == 0 ? 0.0 : 95.88 / (8128.0 / sum + 100.0))
+let TND_TABLE = iota(16 * 16 * 128).map(fn (idx) {
+  let t = idx / (16 * 128)
+  let n = idx / 128 % 16
+  let d = idx % 128
+  let sum = t / 8227.0 + n / 12241.0 + d / 22638.0
+  sum > 0 ? 159.79 / (1.0 / sum + 100.0) : 0.0
+})
+
+# Pulse と Noise で共通のエンベロープ（音量の自動減衰）。フィールド名が
+# 両クラスで揃っているので、どちらのインスタンスを渡しても同じ処理でよい。
+fn clock_envelope(ch) {
+  if ch.envelope_start {
+    ch.envelope_start = false
+    ch.envelope_decay = 15
+    ch.envelope_div = ch.envelope_period
+  } else if ch.envelope_div == 0 {
+    ch.envelope_div = ch.envelope_period
+    if ch.envelope_decay > 0 {
+      ch.envelope_decay -= 1
+    } else if ch.length_halt {
+      ch.envelope_decay = 15  # loop flag
+    }
+  } else {
+    ch.envelope_div -= 1
+  }
+}
+fn cur_volume(ch) {
+  ch.constant_volume ? ch.volume : ch.envelope_decay
+}
+
+# 矩形波チャンネル。メンバは §15.2 の 4 要素（Timer / Length / Envelope / Sweep）に対応。
+# 共通パターン：「X_period = 設定値（リロード値）、X（timer / div）= 現在のカウントダウン残り」。
+class Pulse {
+  # -- 波形（音の高さと音色。$4002-$4003）--
+  duty: Long = 0      # 音色(4種)
+  duty_pos: Long = 0  # 8ステップ波形の現在位置
+  timer: Long = 0     # 0 になるたびに波形が 1 ステップ進む
+  timer_period: Long = 0
+  # -- 音の長さ（length counter。$4003 / $4015）--
+  length: Long = 0  # 残り音長。0 になると無音
+  enabled: Bool = false
+  length_halt: Bool = false
+  constant_volume: Bool = false
+  # -- 音量（エンベロープ = 自動減衰。$4000）--
+  volume: Long = 0              # constant_volume 時の固定音量
+  envelope_start: Bool = false  # $4003 書き込みで立ち、次の quarter frame で減衰を初期化
+  envelope_period: Long = 0
+  envelope_div: Long = 0
+  envelope_decay: Long = 0  # 実際の音量(15→0)
+  # -- スイープ（音程の自動変化。$4001）--
+  sweep_enable: Bool = false
+  sweep_negate: Bool = false
+  sweep_reload: Bool = false
+  sweep_period: Long = 0
+  sweep_shift: Long = 0
+  sweep_div: Long = 0
+
+  new(.channel_two: Bool) {}  # pulse2 は sweep negate 時の +1 補正がない
+
+  # CPU 2 クロックに 1 回：波形を進める
+  clock_timer() {
+    if self.timer == 0 {
+      self.timer = self.timer_period
+      self.duty_pos = self.duty_pos + 1 & 7
+    } else {
+      self.timer -= 1
+    }
+  }
+  # quarter frame：音量減衰
+  clock_envelope() {
+    clock_envelope(self)
+  }
+  # half frame：音長カウントダウン
+  clock_length() {
+    if !self.length_halt && self.length > 0 {
+      self.length -= 1
+    }
+  }
+  # half frame：音程変化
+  clock_sweep() {
+    if self.sweep_div == 0 && self.sweep_enable && self.sweep_shift > 0 {
+      let delta = self.timer_period >> self.sweep_shift
+      if self.sweep_negate {
+        self.timer_period = self.timer_period -
+          delta -
+          (self.channel_two ? 0 : 1) &
+          0xFFFF
+      } else {
+        self.timer_period = self.timer_period + delta & 0xFFFF
+      }
+    }
+    if self.sweep_div == 0 || self.sweep_reload {
+      self.sweep_div = self.sweep_period
+      self.sweep_reload = false
+    } else {
+      self.sweep_div -= 1
+    }
+  }
+  # 鳴らせる状態か（音長・ミュート条件）
+  audible() {
+    # timer_period が 8 未満 / 0x7FF 超はミュート（実機仕様）
+    self.enabled &&
+      self.length > 0 &&
+      self.timer_period >= 8 &&
+      self.timer_period <= 0x7FF
+  }
+  cur_volume() {
+    cur_volume(self)
+  }
+  # 今この瞬間の出力値（0-15）
+  output() {
+    if !self.audible() || PULSE_DUTY[self.duty][self.duty_pos] == 0 {
+      return 0
+    }
+    self.cur_volume()
+  }
+
+  serialize(w) {
+    w.u8(self.duty)
+    w.u8(self.duty_pos)
+    w.u16(self.timer)
+    w.u16(self.timer_period)
+    w.u8(self.length)
+    w.bool(self.enabled)
+    w.bool(self.length_halt)
+    w.bool(self.constant_volume)
+    w.u8(self.volume)
+    w.bool(self.envelope_start)
+    w.u8(self.envelope_period)
+    w.u8(self.envelope_div)
+    w.u8(self.envelope_decay)
+    w.bool(self.sweep_enable)
+    w.bool(self.sweep_negate)
+    w.bool(self.sweep_reload)
+    w.u8(self.sweep_period)
+    w.u8(self.sweep_shift)
+    w.u8(self.sweep_div)
+  }
+  deserialize(r) {
+    self.duty = r.u8()
+    self.duty_pos = r.u8()
+    self.timer = r.u16()
+    self.timer_period = r.u16()
+    self.length = r.u8()
+    self.enabled = r.bool()
+    self.length_halt = r.bool()
+    self.constant_volume = r.bool()
+    self.volume = r.u8()
+    self.envelope_start = r.bool()
+    self.envelope_period = r.u8()
+    self.envelope_div = r.u8()
+    self.envelope_decay = r.u8()
+    self.sweep_enable = r.bool()
+    self.sweep_negate = r.bool()
+    self.sweep_reload = r.bool()
+    self.sweep_period = r.u8()
+    self.sweep_shift = r.u8()
+    self.sweep_div = r.u8()
+  }
+}
+
+# 三角波。length/enabled は Pulse と同じ仕組み。エンベロープの代わりに
+# linear counter（より細かい音長制御）を持つ。
+class Triangle {
+  timer: Long = 0
+  timer_period: Long = 0
+  length: Long = 0
+  length_halt: Bool = false  # = control flag
+  linear: Long = 0
+  linear_reload: Long = 0
+  linear_reload_flag: Bool = false
+  seq_pos: Long = 0  # 32 ステップ三角波シーケンスの現在位置
+  enabled: Bool = false
+  new() {}
+
+  clock_timer() {
+    if self.timer_period < 2 {
+      return  # 高すぎる音は鳴らさない
+    }
+    if self.timer == 0 {
+      self.timer = self.timer_period
+      if self.length > 0 && self.linear > 0 {
+        self.seq_pos = self.seq_pos + 1 & 31
+      }
+    } else {
+      self.timer -= 1
+    }
+  }
+  clock_linear() {
+    if self.linear_reload_flag {
+      self.linear = self.linear_reload
+    } else if self.linear > 0 {
+      self.linear -= 1
+    }
+    if !self.length_halt {
+      self.linear_reload_flag = false
+    }
+  }
+  clock_length() {
+    if !self.length_halt && self.length > 0 {
+      self.length -= 1
+    }
+  }
+  output() {
+    self.timer_period < 2 ? 0 : TRI_SEQ[self.seq_pos]
+  }
+
+  serialize(w) {
+    w.u16(self.timer)
+    w.u16(self.timer_period)
+    w.u8(self.length)
+    w.bool(self.length_halt)
+    w.u8(self.linear)
+    w.u8(self.linear_reload)
+    w.bool(self.linear_reload_flag)
+    w.u8(self.seq_pos)
+    w.bool(self.enabled)
+  }
+  deserialize(r) {
+    self.timer = r.u16()
+    self.timer_period = r.u16()
+    self.length = r.u8()
+    self.length_halt = r.bool()
+    self.linear = r.u8()
+    self.linear_reload = r.u8()
+    self.linear_reload_flag = r.bool()
+    self.seq_pos = r.u8()
+    self.enabled = r.bool()
+  }
+}
+
+# ノイズ。波形テーブルの代わりに LFSR（線形帰還シフトレジスタ）が擬似乱数を作る。
+# length/envelope は Pulse と同じ仕組み。
+class Noise {
+  timer: Long = 0
+  timer_period: Long = 4
+  lfsr: Long = 1
+  mode: Bool = false
+  enabled: Bool = false
+  length_halt: Bool = false
+  constant_volume: Bool = false
+  volume: Long = 0
+  length: Long = 0
+  envelope_start: Bool = false
+  envelope_period: Long = 0
+  envelope_div: Long = 0
+  envelope_decay: Long = 0
+  new() {}
+
+  clock_timer() {
+    if self.timer == 0 {
+      self.timer = self.timer_period
+      let bit = self.mode ? self.lfsr >> 6 & 1 : self.lfsr >> 1 & 1
+      let fb = self.lfsr & 1 ^ bit
+      self.lfsr = self.lfsr >> 1 | fb << 14
+    } else {
+      self.timer -= 1
+    }
+  }
+  clock_envelope() {
+    clock_envelope(self)
+  }
+  clock_length() {
+    if !self.length_halt && self.length > 0 {
+      self.length -= 1
+    }
+  }
+  audible() {
+    self.enabled && self.length > 0
+  }
+  cur_volume() {
+    cur_volume(self)
+  }
+  output() {
+    if !self.audible() || self.lfsr & 1 != 0 {
+      return 0
+    }
+    self.cur_volume()
+  }
+
+  serialize(w) {
+    w.u16(self.timer)
+    w.u16(self.timer_period)
+    w.u16(self.lfsr)
+    w.bool(self.mode)
+    w.bool(self.enabled)
+    w.bool(self.length_halt)
+    w.bool(self.constant_volume)
+    w.u8(self.volume)
+    w.u8(self.length)
+    w.bool(self.envelope_start)
+    w.u8(self.envelope_period)
+    w.u8(self.envelope_div)
+    w.u8(self.envelope_decay)
+  }
+  deserialize(r) {
+    self.timer = r.u16()
+    self.timer_period = r.u16()
+    self.lfsr = r.u16()
+    self.mode = r.bool()
+    self.enabled = r.bool()
+    self.length_halt = r.bool()
+    self.constant_volume = r.bool()
+    self.volume = r.u8()
+    self.length = r.u8()
+    self.envelope_start = r.bool()
+    self.envelope_period = r.u8()
+    self.envelope_div = r.u8()
+    self.envelope_decay = r.u8()
+  }
+}
+
+# DMC（サンプル再生）。メモリから 1 バイトずつ DMA 読みし、
+# 1 bit ずつ output_level を ±2 するデルタ変調。
+class DMC {
+  timer: Long = 0
+  timer_period: Long = 428
+  output_level: Long = 0  # 0-127
+  shift: Long = 0
+  bits_left: Long = 0
+  buffer: Long = 0
+  buffer_empty: Bool = true
+  sample_addr_base: Long = 0xC000
+  sample_len: Long = 1
+  cur_addr: Long = 0
+  bytes_left: Long = 0
+  loop: Bool = false
+  irq_enable: Bool = false
+  irq_pending: Bool = false
+  enabled: Bool = false
+  new() {}
+
+  clock_timer(bus) {
+    if self.timer != 0 {
+      self.timer -= 1
+      return
+    }
+    self.timer = self.timer_period
+    if self.bits_left == 0 {
+      self.bits_left = 8
+      self.shift = self.buffer
+      self.buffer_empty = true
+    }
+    if !self.buffer_empty || self.bits_left > 0 {
+      if self.shift & 1 != 0 {
+        if self.output_level <= 125 {
+          self.output_level += 2
+        }
+      } else if self.output_level >= 2 {
+        self.output_level -= 2
+      }
+    }
+    self.shift >>= 1
+    self.bits_left -= 1
+    if self.buffer_empty && self.bytes_left > 0 {
+      self.buffer = bus.read(self.cur_addr)
+      self.buffer_empty = false
+      self.cur_addr = self.cur_addr == 0xFFFF ? 0x8000 : self.cur_addr + 1
+      self.bytes_left -= 1
+      if self.bytes_left == 0 {
+        if self.loop {
+          self.restart()
+        } else if self.irq_enable {
+          self.irq_pending = true
+        }
+      }
+      # 実機は DMA で CPU を 1-4 サイクル止めるが、簡易実装では省略
+    }
+  }
+  restart() {
+    self.cur_addr = self.sample_addr_base
+    self.bytes_left = self.sample_len
+  }
+  output() {
+    self.output_level
+  }
+
+  serialize(w) {
+    w.u16(self.timer)
+    w.u16(self.timer_period)
+    w.u8(self.output_level)
+    w.u8(self.shift)
+    w.u8(self.bits_left)
+    w.u8(self.buffer)
+    w.bool(self.buffer_empty)
+    w.u16(self.sample_addr_base)
+    w.u16(self.sample_len)
+    w.u16(self.cur_addr)
+    w.u16(self.bytes_left)
+    w.bool(self.loop)
+    w.bool(self.irq_enable)
+    w.bool(self.irq_pending)
+    w.bool(self.enabled)
+  }
+  deserialize(r) {
+    self.timer = r.u16()
+    self.timer_period = r.u16()
+    self.output_level = r.u8()
+    self.shift = r.u8()
+    self.bits_left = r.u8()
+    self.buffer = r.u8()
+    self.buffer_empty = r.bool()
+    self.sample_addr_base = r.u16()
+    self.sample_len = r.u16()
+    self.cur_addr = r.u16()
+    self.bytes_left = r.u16()
+    self.loop = r.bool()
+    self.irq_enable = r.bool()
+    self.irq_pending = r.bool()
+    self.enabled = r.bool()
+  }
+}
+
+class APU {
+  cpu_cycle_count: Long = 0   # 偶数サイクルだけ timer を進めるための通算カウンタ
+  frame_step: Long = 0        # フレームカウンタの現在 step
+  frame_step_cycle: Long = 0  # 現在 step 内の経過 CPU サイクル
+  mode_4step: Bool = true     # $4017 bit7：0=4-step / 1=5-step
+  irq_inhibit: Bool = false   # $4017 bit6：フレーム IRQ 抑制
+  frame_irq: Bool = false     # 4-step 最終 step で立つ IRQ フラグ
+
+  # 出力段（capture_samples が true のときだけ動く）
+  capture_samples: Bool = false
+  low_pass_prev: Float = 0.0
+  low_pass_alpha: Float = 0.136  # = exp(-2π×14000/44100)。実機出力段の一次ローパス 14kHz 相当
+  sample_acc: Float = 0.0        # 出力タイミング用の分数アキュムレータ
+  mix_acc: Float = 0.0           # 平均化リサンプリング用: 出力の積算
+  mix_n: Long = 0                # 平均化リサンプリング用: 積算サンプル数
+
+  # 各チャンネル（run() が let p1 = self.pulse1 と受けたときに型付きで読めるよう、クラスを書いておく）
+  pulse1: Pulse
+  pulse2: Pulse
+  triangle: Triangle
+  noise: Noise
+  dmc: DMC
+
+  new(.bus) {
+    self.pulse1 = Pulse(false)
+    self.pulse2 = Pulse(true)
+    self.triangle = Triangle()
+    self.noise = Noise()
+    self.dmc = DMC()
+    self.sample_buffer = []
+  }
+
+  irq_pending() {
+    self.frame_irq || self.dmc.irq_pending
+  }
+  clear_frame_irq() {
+    self.frame_irq = false
+  }
+  # 溜まったサンプルを取り出す（capture_samples が true のときだけ溜まる）
+  take_samples() {
+    let s = self.sample_buffer
+    self.sample_buffer = []
+    s
+  }
+
+  # $4000-$4013 書き込み
+  write(addr, v) {
+    match addr {
+      0x4000 | 0x4004 => {
+        let p = addr == 0x4000 ? self.pulse1 : self.pulse2
+        p.duty = v >> 6 & 3
+        p.length_halt = v & 0x20 != 0
+        p.constant_volume = v & 0x10 != 0
+        p.volume = v & 0x0F
+        p.envelope_period = v & 0x0F
+      },
+      0x4001 | 0x4005 => {
+        let p = addr == 0x4001 ? self.pulse1 : self.pulse2
+        p.sweep_enable = v & 0x80 != 0
+        p.sweep_period = v >> 4 & 7
+        p.sweep_negate = v & 0x08 != 0
+        p.sweep_shift = v & 7
+        p.sweep_reload = true
+      },
+      0x4002 | 0x4006 => {
+        let p = addr == 0x4002 ? self.pulse1 : self.pulse2
+        p.timer_period = p.timer_period & 0x0700 | v
+      },
+      0x4003 | 0x4007 => {
+        let p = addr == 0x4003 ? self.pulse1 : self.pulse2
+        p.timer_period = p.timer_period & 0x00FF | (v & 7) << 8
+        if p.enabled {
+          p.length = LENGTH_TABLE[v >> 3 & 0x1F]
+        }
+        p.duty_pos = 0
+        p.envelope_start = true
+      },
+      0x4008 => {
+        self.triangle.length_halt = v & 0x80 != 0
+        self.triangle.linear_reload = v & 0x7F
+      },
+      0x400A => self.triangle.timer_period = self.triangle.timer_period &
+        0x0700 |
+        v,
+      0x400B => {
+        let t = self.triangle
+        t.timer_period = t.timer_period & 0x00FF | (v & 7) << 8
+        if t.enabled {
+          t.length = LENGTH_TABLE[v >> 3 & 0x1F]
+        }
+        t.linear_reload_flag = true
+      },
+      0x400C => {
+        let n = self.noise
+        n.length_halt = v & 0x20 != 0
+        n.constant_volume = v & 0x10 != 0
+        n.volume = v & 0x0F
+        n.envelope_period = v & 0x0F
+      },
+      0x400E => {
+        self.noise.mode = v & 0x80 != 0
+        self.noise.timer_period = NOISE_PERIOD[v & 0x0F]
+      },
+      0x400F => {
+        if self.noise.enabled {
+          self.noise.length = LENGTH_TABLE[v >> 3 & 0x1F]
+        }
+        self.noise.envelope_start = true
+      },
+      0x4010 => {
+        let d = self.dmc
+        d.irq_enable = v & 0x80 != 0
+        d.loop = v & 0x40 != 0
+        d.timer_period = DMC_RATE[v & 0x0F]
+        if !d.irq_enable {
+          d.irq_pending = false
+        }
+      },
+      0x4011 => self.dmc.output_level = v & 0x7F,
+      0x4012 => self.dmc.sample_addr_base = 0xC000 | v << 6,
+      0x4013 => self.dmc.sample_len = (v << 4) + 1,
+      _ => nil,
+    }
+  }
+
+  # $4015 読み出し
+  read_status() {
+    mut r = 0
+    if self.pulse1.length > 0 {
+      r |= 0x01
+    }
+    if self.pulse2.length > 0 {
+      r |= 0x02
+    }
+    if self.triangle.length > 0 {
+      r |= 0x04
+    }
+    if self.noise.length > 0 {
+      r |= 0x08
+    }
+    if self.dmc.bytes_left > 0 {
+      r |= 0x10
+    }
+    if self.frame_irq {
+      r |= 0x40
+    }
+    if self.dmc.irq_pending {
+      r |= 0x80
+    }
+    self.frame_irq = false  # 読むとフレーム IRQ はクリア
+    r
+  }
+
+  # $4015 書き込み
+  write_status(v) {
+    self.pulse1.enabled = v & 0x01 != 0
+    if !self.pulse1.enabled {
+      self.pulse1.length = 0
+    }
+    self.pulse2.enabled = v & 0x02 != 0
+    if !self.pulse2.enabled {
+      self.pulse2.length = 0
+    }
+    self.triangle.enabled = v & 0x04 != 0
+    if !self.triangle.enabled {
+      self.triangle.length = 0
+    }
+    self.noise.enabled = v & 0x08 != 0
+    if !self.noise.enabled {
+      self.noise.length = 0
+    }
+    let d = self.dmc
+    d.enabled = v & 0x10 != 0
+    if !d.enabled {
+      d.bytes_left = 0
+    } else if d.bytes_left == 0 {
+      d.restart()
+    }
+    d.irq_pending = false
+  }
+
+  # $4017 書き込み
+  write_frame_counter(v) {
+    self.mode_4step = v & 0x80 == 0
+    self.irq_inhibit = v & 0x40 != 0
+    if self.irq_inhibit {
+      self.frame_irq = false
+    }
+    self.frame_step_cycle = 0
+    self.frame_step = 0
+
+    # 5-step モードへの切り替え時は quarter/half frame を即時クロックする
+    # （実機仕様。これが無いと曲終わりのジングル後に音が残る）
+    if !self.mode_4step {
+      self.clock_quarter_frame()
+      self.clock_half_frame()
+    }
+  }
+
+  clock_quarter_frame() {
+    self.pulse1.clock_envelope()
+    self.pulse2.clock_envelope()
+    self.triangle.clock_linear()
+    self.noise.clock_envelope()
+  }
+  clock_half_frame() {
+    self.pulse1.clock_length()
+    self.pulse1.clock_sweep()
+    self.pulse2.clock_length()
+    self.pulse2.clock_sweep()
+    self.triangle.clock_length()
+    self.noise.clock_length()
+  }
+  clock_frame_counter() {
+    self.frame_step_cycle += 1
+    let c = self.frame_step_cycle
+    # 7457 未満は何も起きない（ほとんどのサイクルはここで帰る）
+    if c >= 7457 {
+      self.frame_counter_event(c)
+    }
+  }
+  # フレームカウンタが c サイクル目に達したときの処理
+  frame_counter_event(c) {
+    mut step = -1
+    if self.mode_4step {
+      if c == 7457 {
+        step = 0
+      } else if c == 14913 {
+        step = 1
+      } else if c == 22371 {
+        step = 2
+      } else if c == 29829 {
+        step = 3
+        if !self.irq_inhibit {
+          self.frame_irq = true
+        }
+        self.frame_step_cycle = 0
+      }
+    } else {
+      # 5-step モード。29829 サイクル目は「何も起きない」のが実機仕様（分岐なしは意図的）
+      if c == 7457 {
+        step = 0
+      } else if c == 14913 {
+        step = 1
+      } else if c == 22371 {
+        step = 2
+      } else if c == 37281 {
+        step = 4
+        self.frame_step_cycle = 0
+      }
+    }
+    if step == 0 || step == 2 {
+      self.clock_quarter_frame()
+    }
+    if step == 1 || step == 3 || step == 4 {
+      self.clock_half_frame()
+      self.clock_quarter_frame()
+    }
+  }
+  # 現在の frame_step_cycle より後で、次に何かが起きるサイクル（無ければ -1）
+  next_frame_event() {
+    let c = self.frame_step_cycle
+    let last = self.mode_4step ? 29829 : 37281
+    cond {
+      c < 7457 => 7457,
+      c < 14913 => 14913,
+      c < 22371 => 22371,
+      c < last => last,
+      _ => -1,
+    }
+  }
+
+  # 実機相当の非線形ミキサ（NESdev wiki の実測式）
+  mix_sample() {
+    mut p = 0.0
+    let sum = self.pulse1.output() + self.pulse2.output()
+    if sum > 0 {
+      p = 95.88 / (8128.0 / sum + 100.0)
+    }
+    mut tnd = 0.0
+    let t = self.triangle.output() / 8227.0
+    let n = self.noise.output() / 12241.0
+    let d = self.dmc.output() / 22638.0
+    if t + n + d > 0 {
+      tnd = 159.79 / (1.0 / (t + n + d) + 100.0)
+    }
+    p + tnd  # 0..~1
+  }
+
+  # CPU 1 サイクルぶん進める
+  step_cpu_cycle() {
+    if self.cpu_cycle_count & 1 == 0 {
+      self.pulse1.clock_timer()
+      self.pulse2.clock_timer()
+    }
+    self.triangle.clock_timer()
+    self.noise.clock_timer()
+    self.dmc.clock_timer(self.bus)
+    self.clock_frame_counter()
+    self.cpu_cycle_count += 1
+
+    if self.capture_samples {
+      # 平均化リサンプリング: 毎 CPU サイクルの出力を積算し、
+      # 約 40.58 サイクルごと（44.1kHz 換算）に平均値を 1 サンプル出力する。
+      # mix_n はサンプルごとに 40 か 41 になる。
+      self.mix_acc += self.mix_sample()
+      self.mix_n += 1
+      self.sample_acc += 1.0
+      if self.sample_acc >= CPU_PER_SAMPLE {
+        self.sample_acc -= CPU_PER_SAMPLE
+        let x = self.mix_acc / self.mix_n
+        self.low_pass_prev = self.low_pass_prev * self.low_pass_alpha +
+          x * (1.0 - self.low_pass_alpha)
+        self.sample_buffer.push(self.low_pass_prev)
+        self.mix_acc = 0.0
+        self.mix_n = 0
+      }
+    }
+  }
+
+  # CPU n サイクルぶん進める。step_cpu_cycle() を n 回呼ぶのと同じ結果になる。
+  #
+  # 毎サイクル動くのは各チャンネルのタイマ（とフレームカウンタの計数）だけで、
+  # 音長・エンベロープ・スイープはフレームカウンタのイベント（1 フレームに
+  # 4 回程度）でしか変わらない。そこで次のイベントまでを 1 区間として、
+  # タイマをローカル変数で回し、区間の終わりにフィールドへ書き戻してから
+  # イベントを処理する。サンプルを作る（capture_samples）ときは毎サイクル
+  # ミキサを通す必要があるので step_cpu_cycle() を使う。
+  # capture_samples が true のときは、mix_sample() を毎サイクル呼ぶ代わりに
+  # 表引きミキサ（PULSE_TABLE/TND_TABLE）で合成する。値は mix_sample() と
+  # 同じ式を前計算しただけなので一致する（tests/test_apu.cul で step_cpu_cycle()
+  # との比較を取っている）。produce をチャンク処理の外で 1 回だけ読み、
+  # ループ内では分岐だけにしてある（分岐予測で実質タダになる一方、
+  # capture_samples=false の既存の速さは保ったまま音を作れる）。
+  run(n) {
+    let p1 = self.pulse1
+    let p2 = self.pulse2
+    let tri = self.triangle
+    let noi = self.noise
+    let dmc = self.dmc
+    let bus = self.bus
+    let produce = self.capture_samples
+    mut cnt = self.cpu_cycle_count
+    mut mix_acc = self.mix_acc
+    mut mix_n = self.mix_n
+    mut sample_acc = self.sample_acc
+    mut low_pass_prev = self.low_pass_prev
+    let low_pass_alpha = self.low_pass_alpha
+    mut left = n
+    while left > 0 {
+      let fsc = self.frame_step_cycle
+      let next = self.next_frame_event()
+      let chunk = next > 0 ? Math.min(left, next - fsc) : left
+
+      mut p1_timer = p1.timer
+      let p1_period = p1.timer_period
+      mut p1_pos = p1.duty_pos
+      mut p2_timer = p2.timer
+      let p2_period = p2.timer_period
+      mut p2_pos = p2.duty_pos
+      let tri_on = tri.timer_period >= 2  # 高すぎる音は鳴らさない（タイマも止まる）
+      mut tri_timer = tri.timer
+      let tri_period = tri.timer_period
+      let tri_step = tri.length > 0 && tri.linear > 0
+      mut tri_pos = tri.seq_pos
+      mut n_timer = noi.timer
+      let n_period = noi.timer_period
+      let n_shift = noi.mode ? 6 : 1
+      mut lfsr = noi.lfsr
+      mut d_timer = dmc.timer
+      mut d_out = dmc.output_level
+
+      # 音長・エンベロープ・定数音量・duty 波形は quarter/half frame でしか
+      # 変わらない（= このチャンク内は一定）ので、ここで 1 回だけ読む。
+      mut p1_vol = 0
+      mut p1_duty = PULSE_DUTY[0]
+      mut p2_vol = 0
+      mut p2_duty = PULSE_DUTY[0]
+      mut n_vol = 0
+      mut n_audible = false
+      if produce {
+        if p1.enabled && p1.length > 0 && p1_period >= 8 && p1_period <= 0x7FF {
+          p1_vol = p1.constant_volume ? p1.volume : p1.envelope_decay
+          p1_duty = PULSE_DUTY[p1.duty]
+        }
+        if p2.enabled && p2.length > 0 && p2_period >= 8 && p2_period <= 0x7FF {
+          p2_vol = p2.constant_volume ? p2.volume : p2.envelope_decay
+          p2_duty = PULSE_DUTY[p2.duty]
+        }
+        n_audible = noi.enabled && noi.length > 0
+        if n_audible {
+          n_vol = noi.constant_volume ? noi.volume : noi.envelope_decay
+        }
+      }
+
+      mut i = 0
+      while i < chunk {
+        i += 1
+        # 矩形波は CPU 2 クロックに 1 回
+        if cnt & 1 == 0 {
+          if p1_timer == 0 {
+            p1_timer = p1_period
+            p1_pos = p1_pos + 1 & 7
+          } else {
+            p1_timer -= 1
+          }
+          if p2_timer == 0 {
+            p2_timer = p2_period
+            p2_pos = p2_pos + 1 & 7
+          } else {
+            p2_timer -= 1
+          }
+        }
+        if tri_on {
+          if tri_timer == 0 {
+            tri_timer = tri_period
+            if tri_step {
+              tri_pos = tri_pos + 1 & 31
+            }
+          } else {
+            tri_timer -= 1
+          }
+        }
+        if n_timer == 0 {
+          n_timer = n_period
+          let fb = lfsr & 1 ^ lfsr >> n_shift & 1
+          lfsr = lfsr >> 1 | fb << 14
+        } else {
+          n_timer -= 1
+        }
+        # DMC はタイマが 0 になったときだけ本体（バス読み出しを含む）を呼ぶ
+        if d_timer == 0 {
+          dmc.timer = 0
+          dmc.clock_timer(bus)
+          d_timer = dmc.timer
+          if produce {
+            d_out = dmc.output_level
+          }
+        } else {
+          d_timer -= 1
+        }
+        cnt += 1
+
+        if produce {
+          let p1o = p1_duty[p1_pos] == 0 ? 0 : p1_vol
+          let p2o = p2_duty[p2_pos] == 0 ? 0 : p2_vol
+          let to = tri_on ? TRI_SEQ[tri_pos] : 0
+          let no = n_audible && lfsr & 1 == 0 ? n_vol : 0
+          mix_acc += PULSE_TABLE[p1o + p2o] + TND_TABLE[to * 2048 + no * 128 + d_out]
+          mix_n += 1
+          sample_acc += 1.0
+          if sample_acc >= CPU_PER_SAMPLE {
+            sample_acc -= CPU_PER_SAMPLE
+            let x = mix_acc / mix_n
+            low_pass_prev = low_pass_prev * low_pass_alpha + x * (1.0 - low_pass_alpha)
+            self.sample_buffer.push(low_pass_prev)
+            mix_acc = 0.0
+            mix_n = 0
+          }
+        }
+      }
+
+      p1.timer = p1_timer
+      p1.duty_pos = p1_pos
+      p2.timer = p2_timer
+      p2.duty_pos = p2_pos
+      tri.timer = tri_timer
+      tri.seq_pos = tri_pos
+      noi.timer = n_timer
+      noi.lfsr = lfsr
+      dmc.timer = d_timer
+      self.frame_step_cycle = fsc + chunk
+      left -= chunk
+      if self.frame_step_cycle == next {
+        self.frame_counter_event(next)
+      }
+    }
+    self.cpu_cycle_count = cnt
+    self.mix_acc = mix_acc
+    self.mix_n = mix_n
+    self.sample_acc = sample_acc
+    self.low_pass_prev = low_pass_prev
+  }
+
+  # ===== セーブステート（第 19 章）=====
+  # 出力段（ローパス・リサンプラ）の途中状態は流さない。
+  serialize(w) {
+    self.pulse1.serialize(w)
+    self.pulse2.serialize(w)
+    self.triangle.serialize(w)
+    self.noise.serialize(w)
+    self.dmc.serialize(w)
+    w.i64(self.cpu_cycle_count)
+    w.i64(self.frame_step)
+    w.i64(self.frame_step_cycle)
+    w.bool(self.mode_4step)
+    w.bool(self.irq_inhibit)
+    w.bool(self.frame_irq)
+  }
+  deserialize(r) {
+    self.pulse1.deserialize(r)
+    self.pulse2.deserialize(r)
+    self.triangle.deserialize(r)
+    self.noise.deserialize(r)
+    self.dmc.deserialize(r)
+    self.cpu_cycle_count = r.i64()
+    self.frame_step = r.i64()
+    self.frame_step_cycle = r.i64()
+    self.mode_4step = r.bool()
+    self.irq_inhibit = r.bool()
+    self.frame_irq = r.bool()
+    self.sample_buffer = []  # 未回収のサンプルは捨てる（二重再生防止）
+  }
+}
+
+export {APU, SAMPLE_RATE}

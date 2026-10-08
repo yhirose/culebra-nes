@@ -1,0 +1,90 @@
+# テスト用 ROM を roms/ に取得する。ROM はこのリポジトリに含めていないので、
+# テストや動作確認の前に一度実行する。
+#
+#   culebra tools/fetch_roms.cul
+#
+# 取得元は christopherpow/nes-test-roms の固定コミット。落としたファイルは
+# SHA-256 を照合してから書き出す（正しいファイルがすでにあれば何もしない）。
+
+let COMMIT = '95d8f621ae55cee0d09b91519a8989ae0e64753b'
+let BASE = "https://raw.githubusercontent.com/christopherpow/nes-test-roms/{COMMIT}"
+let ROM_DIR = FS.normpath(FS.join(FS.dirname(Sys.script), '..', 'roms'))
+
+# (roms/ での名前, 取得元リポジトリでのパス, SHA-256)
+let ROMS = [
+  (
+    'nestest.nes',
+    'other/nestest.nes',
+    'f67d55fd6b3cf0bad1cc85f1df0d739c65b53e79cecb7fea8f77ec0eadab0004',
+  ),
+  (
+    'nestest.log',
+    'other/nestest.log',
+    '442c4dd5539c7e88b3fd73c7b732a7eadbd22b47c2cd9e58397ef147f64f6f8f',
+  ),
+  (
+    '01-basics.nes',
+    'instr_test-v5/rom_singles/01-basics.nes',
+    '4dd1cdd406bc3f747972e7da314ce8ca89321eb7a836c1ced569ee54ae44a384',
+  ),
+  (
+    '10-branches.nes',
+    'instr_test-v5/rom_singles/10-branches.nes',
+    '63ab768e88931db6f7dfcfafe43d5e29ebc3dcb80da8fc7fcda8c930f34aef54',
+  ),
+  (
+    '11-stack.nes',
+    'instr_test-v5/rom_singles/11-stack.nes',
+    'c534191fe3ea4c8940944fda98dd58eb42710268d453f97e8e2c4ae7f15f9cdb',
+  ),
+  (
+    'official_only.nes',
+    'instr_test-v5/official_only.nes',
+    '589b8835deb5cbc69618dac193a3dbd675540f7f2794e2d2a92e97beb8abc3cb',
+  ),
+  (
+    '01.basics.nes',
+    'sprite_hit_tests_2005.10.05/01.basics.nes',
+    '51819e8e502bd88fe3b7244198a074dbeef2e848f66c587be04b04f1f0d4bb52',
+  ),
+  (
+    '1-clocking.nes',
+    'mmc3_test_2/rom_singles/1-clocking.nes',
+    'b06d8a97f0ca672be92c841d6af7d1e650696e86e9cc0cf6eeb90d67a6ab499b',
+  ),
+  (
+    'full_palette.nes',
+    'full_palette/full_palette.nes',
+    '7924ba0a808fb1b7029fab5b3fcfe08c8a318a9bdae2948258ffdcbb8d99b657',
+  ),
+  (
+    'spritecans.nes',
+    'spritecans-2011/spritecans.nes',
+    '87ccbff575df8679b7474688090ba758c50334bcf3a794ec64867fddded2c61d',
+  ),
+]
+
+FS.mkdir(ROM_DIR) unless FS.is_dir(ROM_DIR)
+
+mut failed = 0
+for (name, path, sha) in ROMS {
+  let dst = FS.join(ROM_DIR, name)
+  if FS.is_file(dst) && Hash.sha256(FS.read(dst)) == sha {
+    println("あり      {name}")
+    continue
+  }
+  let r = Http.get("{BASE}/{path}", timeout: 30)
+  if !r.ok {
+    IO.eprintln("失敗      {name}: HTTP {r.status} {r.reason}")
+    failed += 1
+    continue
+  }
+  if Hash.sha256(r.body) != sha {
+    IO.eprintln("失敗      {name}: SHA-256 が一致しません")
+    failed += 1
+    continue
+  }
+  FS.write(dst, r.body)
+  println("取得      {name}")
+}
+Sys.exit(1) if failed > 0

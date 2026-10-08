@@ -1,0 +1,925 @@
+# 6502 CPU 実装。docs/04-07 参照。
+
+# ステータスフラグ
+let FC = 1 << 0
+let FZ = 1 << 1
+let FI = 1 << 2
+let FD = 1 << 3
+let FB = 1 << 4
+let FU = 1 << 5
+let FV = 1 << 6
+let FN = 1 << 7
+
+# 256 個の opcode → (命令, アドレッシングモード, サイクル, ページ跨ぎで +1 するか) の表
+let OP_TABLE = [
+  ('BRK', 'imp', 7, false), ('ORA', 'izx', 6, false), ('XXX', 'imp', 2, false), ('SLO', 'izx', 8, false),    # 00
+  ('NOP', 'zp', 3, false), ('ORA', 'zp', 3, false), ('ASL', 'zp', 5, false), ('SLO', 'zp', 5, false),        # 04
+  ('PHP', 'imp', 3, false), ('ORA', 'imm', 2, false), ('ASL_A', 'imp', 2, false), ('XXX', 'imm', 2, false),  # 08
+  ('NOP', 'abs', 4, false), ('ORA', 'abs', 4, false), ('ASL', 'abs', 6, false), ('SLO', 'abs', 6, false),    # 0C
+  ('BPL', 'imp', 2, false), ('ORA', 'izy', 5, true), ('XXX', 'imp', 2, false), ('SLO', 'izy', 8, false),     # 10
+  ('NOP', 'zpx', 4, false), ('ORA', 'zpx', 4, false), ('ASL', 'zpx', 6, false), ('SLO', 'zpx', 6, false),    # 14
+  ('CLC', 'imp', 2, false), ('ORA', 'aby', 4, true), ('NOP', 'imp', 2, false), ('SLO', 'aby', 7, false),     # 18
+  ('NOP', 'abx', 4, true), ('ORA', 'abx', 4, true), ('ASL', 'abx', 7, false), ('SLO', 'abx', 7, false),      # 1C
+  ('JSR', 'abs', 6, false), ('AND', 'izx', 6, false), ('XXX', 'imp', 2, false), ('RLA', 'izx', 8, false),    # 20
+  ('BIT', 'zp', 3, false), ('AND', 'zp', 3, false), ('ROL', 'zp', 5, false), ('RLA', 'zp', 5, false),        # 24
+  ('PLP', 'imp', 4, false), ('AND', 'imm', 2, false), ('ROL_A', 'imp', 2, false), ('XXX', 'imm', 2, false),  # 28
+  ('BIT', 'abs', 4, false), ('AND', 'abs', 4, false), ('ROL', 'abs', 6, false), ('RLA', 'abs', 6, false),    # 2C
+  ('BMI', 'imp', 2, false), ('AND', 'izy', 5, true), ('XXX', 'imp', 2, false), ('RLA', 'izy', 8, false),     # 30
+  ('NOP', 'zpx', 4, false), ('AND', 'zpx', 4, false), ('ROL', 'zpx', 6, false), ('RLA', 'zpx', 6, false),    # 34
+  ('SEC', 'imp', 2, false), ('AND', 'aby', 4, true), ('NOP', 'imp', 2, false), ('RLA', 'aby', 7, false),     # 38
+  ('NOP', 'abx', 4, true), ('AND', 'abx', 4, true), ('ROL', 'abx', 7, false), ('RLA', 'abx', 7, false),      # 3C
+  ('RTI', 'imp', 6, false), ('EOR', 'izx', 6, false), ('XXX', 'imp', 2, false), ('SRE', 'izx', 8, false),    # 40
+  ('NOP', 'zp', 3, false), ('EOR', 'zp', 3, false), ('LSR', 'zp', 5, false), ('SRE', 'zp', 5, false),        # 44
+  ('PHA', 'imp', 3, false), ('EOR', 'imm', 2, false), ('LSR_A', 'imp', 2, false), ('XXX', 'imm', 2, false),  # 48
+  ('JMP', 'abs', 3, false), ('EOR', 'abs', 4, false), ('LSR', 'abs', 6, false), ('SRE', 'abs', 6, false),    # 4C
+  ('BVC', 'imp', 2, false), ('EOR', 'izy', 5, true), ('XXX', 'imp', 2, false), ('SRE', 'izy', 8, false),     # 50
+  ('NOP', 'zpx', 4, false), ('EOR', 'zpx', 4, false), ('LSR', 'zpx', 6, false), ('SRE', 'zpx', 6, false),    # 54
+  ('CLI', 'imp', 2, false), ('EOR', 'aby', 4, true), ('NOP', 'imp', 2, false), ('SRE', 'aby', 7, false),     # 58
+  ('NOP', 'abx', 4, true), ('EOR', 'abx', 4, true), ('LSR', 'abx', 7, false), ('SRE', 'abx', 7, false),      # 5C
+  ('RTS', 'imp', 6, false), ('ADC', 'izx', 6, false), ('XXX', 'imp', 2, false), ('RRA', 'izx', 8, false),    # 60
+  ('NOP', 'zp', 3, false), ('ADC', 'zp', 3, false), ('ROR', 'zp', 5, false), ('RRA', 'zp', 5, false),        # 64
+  ('PLA', 'imp', 4, false), ('ADC', 'imm', 2, false), ('ROR_A', 'imp', 2, false), ('XXX', 'imm', 2, false),  # 68
+  ('JMP', 'ind', 5, false), ('ADC', 'abs', 4, false), ('ROR', 'abs', 6, false), ('RRA', 'abs', 6, false),    # 6C
+  ('BVS', 'imp', 2, false), ('ADC', 'izy', 5, true), ('XXX', 'imp', 2, false), ('RRA', 'izy', 8, false),     # 70
+  ('NOP', 'zpx', 4, false), ('ADC', 'zpx', 4, false), ('ROR', 'zpx', 6, false), ('RRA', 'zpx', 6, false),    # 74
+  ('SEI', 'imp', 2, false), ('ADC', 'aby', 4, true), ('NOP', 'imp', 2, false), ('RRA', 'aby', 7, false),     # 78
+  ('NOP', 'abx', 4, true), ('ADC', 'abx', 4, true), ('ROR', 'abx', 7, false), ('RRA', 'abx', 7, false),      # 7C
+  ('NOP', 'imm', 2, false), ('STA', 'izx', 6, false), ('NOP', 'imm', 2, false), ('SAX', 'izx', 6, false),    # 80
+  ('STY', 'zp', 3, false), ('STA', 'zp', 3, false), ('STX', 'zp', 3, false), ('SAX', 'zp', 3, false),        # 84
+  ('DEY', 'imp', 2, false), ('NOP', 'imm', 2, false), ('TXA', 'imp', 2, false), ('XXX', 'imm', 2, false),    # 88
+  ('STY', 'abs', 4, false), ('STA', 'abs', 4, false), ('STX', 'abs', 4, false), ('SAX', 'abs', 4, false),    # 8C
+  ('BCC', 'imp', 2, false), ('STA', 'izy', 6, false), ('XXX', 'imp', 2, false), ('XXX', 'izy', 6, false),    # 90
+  ('STY', 'zpx', 4, false), ('STA', 'zpx', 4, false), ('STX', 'zpy', 4, false), ('SAX', 'zpy', 4, false),    # 94
+  ('TYA', 'imp', 2, false), ('STA', 'aby', 5, false), ('TXS', 'imp', 2, false), ('XXX', 'aby', 5, false),    # 98
+  ('XXX', 'abx', 5, false), ('STA', 'abx', 5, false), ('XXX', 'aby', 5, false), ('XXX', 'aby', 5, false),    # 9C
+  ('LDY', 'imm', 2, false), ('LDA', 'izx', 6, false), ('LDX', 'imm', 2, false), ('LAX', 'izx', 6, false),    # A0
+  ('LDY', 'zp', 3, false), ('LDA', 'zp', 3, false), ('LDX', 'zp', 3, false), ('LAX', 'zp', 3, false),        # A4
+  ('TAY', 'imp', 2, false), ('LDA', 'imm', 2, false), ('TAX', 'imp', 2, false), ('LAX', 'imm', 2, false),    # A8
+  ('LDY', 'abs', 4, false), ('LDA', 'abs', 4, false), ('LDX', 'abs', 4, false), ('LAX', 'abs', 4, false),    # AC
+  ('BCS', 'imp', 2, false), ('LDA', 'izy', 5, true), ('XXX', 'imp', 2, false), ('LAX', 'izy', 5, true),      # B0
+  ('LDY', 'zpx', 4, false), ('LDA', 'zpx', 4, false), ('LDX', 'zpy', 4, false), ('LAX', 'zpy', 4, false),    # B4
+  ('CLV', 'imp', 2, false), ('LDA', 'aby', 4, true), ('TSX', 'imp', 2, false), ('XXX', 'aby', 4, true),      # B8
+  ('LDY', 'abx', 4, true), ('LDA', 'abx', 4, true), ('LDX', 'aby', 4, true), ('LAX', 'aby', 4, true),        # BC
+  ('CPY', 'imm', 2, false), ('CMP', 'izx', 6, false), ('NOP', 'imm', 2, false), ('DCP', 'izx', 8, false),    # C0
+  ('CPY', 'zp', 3, false), ('CMP', 'zp', 3, false), ('DEC', 'zp', 5, false), ('DCP', 'zp', 5, false),        # C4
+  ('INY', 'imp', 2, false), ('CMP', 'imm', 2, false), ('DEX', 'imp', 2, false), ('XXX', 'imm', 2, false),    # C8
+  ('CPY', 'abs', 4, false), ('CMP', 'abs', 4, false), ('DEC', 'abs', 6, false), ('DCP', 'abs', 6, false),    # CC
+  ('BNE', 'imp', 2, false), ('CMP', 'izy', 5, true), ('XXX', 'imp', 2, false), ('DCP', 'izy', 8, false),     # D0
+  ('NOP', 'zpx', 4, false), ('CMP', 'zpx', 4, false), ('DEC', 'zpx', 6, false), ('DCP', 'zpx', 6, false),    # D4
+  ('CLD', 'imp', 2, false), ('CMP', 'aby', 4, true), ('NOP', 'imp', 2, false), ('DCP', 'aby', 7, false),     # D8
+  ('NOP', 'abx', 4, true), ('CMP', 'abx', 4, true), ('DEC', 'abx', 7, false), ('DCP', 'abx', 7, false),      # DC
+  ('CPX', 'imm', 2, false), ('SBC', 'izx', 6, false), ('NOP', 'imm', 2, false), ('ISB', 'izx', 8, false),    # E0
+  ('CPX', 'zp', 3, false), ('SBC', 'zp', 3, false), ('INC', 'zp', 5, false), ('ISB', 'zp', 5, false),        # E4
+  ('INX', 'imp', 2, false), ('SBC', 'imm', 2, false), ('NOP', 'imp', 2, false), ('SBC', 'imm', 2, false),    # E8
+  ('CPX', 'abs', 4, false), ('SBC', 'abs', 4, false), ('INC', 'abs', 6, false), ('ISB', 'abs', 6, false),    # EC
+  ('BEQ', 'imp', 2, false), ('SBC', 'izy', 5, true), ('XXX', 'imp', 2, false), ('ISB', 'izy', 8, false),     # F0
+  ('NOP', 'zpx', 4, false), ('SBC', 'zpx', 4, false), ('INC', 'zpx', 6, false), ('ISB', 'zpx', 6, false),    # F4
+  ('SED', 'imp', 2, false), ('SBC', 'aby', 4, true), ('NOP', 'imp', 2, false), ('ISB', 'aby', 7, false),     # F8
+  ('NOP', 'abx', 4, true), ('SBC', 'abx', 4, true), ('INC', 'abx', 7, false), ('ISB', 'abx', 7, false),      # FC
+]
+
+# nestest.log 互換のプレフィックス判定用: 非公式 NOP / SBC ($EB) スロット
+let UNOFFICIAL_OPS = {
+  0x04,
+  0x0C,
+  0x14,
+  0x1A,
+  0x1C,
+  0x34,
+  0x3A,
+  0x3C,
+  0x44,
+  0x54,
+  0x5A,
+  0x5C,
+  0x64,
+  0x74,
+  0x7A,
+  0x7C,
+  0x80,
+  0xD4,
+  0xDA,
+  0xDC,
+  0xF4,
+  0xFA,
+  0xFC,
+  0xEB,
+}
+
+# 命令のバイト数（トレース用）
+let AM_BYTES = {
+  imp: 1,
+  imm: 2,
+  zp: 2,
+  zpx: 2,
+  zpy: 2,
+  rel: 2,
+  abs: 3,
+  abx: 3,
+  aby: 3,
+  ind: 3,
+  izx: 2,
+  izy: 2,
+}
+
+let BRANCHES = {'BCC', 'BCS', 'BNE', 'BEQ', 'BPL', 'BMI', 'BVC', 'BVS'}
+
+# 表の命令名 → トレースに出すニーモニック（`*` は非公式命令）
+fn mnemonic(name) {
+  match name {
+    'ASL_A' => 'ASL',
+    'LSR_A' => 'LSR',
+    'ROL_A' => 'ROL',
+    'ROR_A' => 'ROR',
+    'LAX' | 'SAX' | 'DCP' | 'ISB' | 'SLO' | 'RLA' | 'SRE' | 'RRA' => "*{name}",
+    'XXX' => '*NOP',
+    _ => name,
+  }
+}
+
+fn hex2(v) {
+  "{v:02X}"
+}
+fn hex4(v) {
+  "{v:04X}"
+}
+
+class CPU {
+  # レジスタ（C++ 版の CpuState）
+  pc: Long = 0
+  a: Long = 0
+  x: Long = 0
+  y: Long = 0
+  s: Long = 0xFD
+  p: Long = 0x24
+
+  cycles: Long = 0
+  total_cycles: Long = 0
+  stall: Long = 0
+  nmi_pending: Bool = false
+  irq_pending: Bool = false
+  crossed: Bool = false  # 直前のアドレッシングでページを跨いだか（C++ 版の Operand::page_crossed）
+
+  tracing: Bool = false
+  last_trace = nil
+
+  new(.bus) {
+    # 表の名前を、この CPU に束縛した関数へ引き当てる
+    let ops = {
+      LDA: |o| self.LDA(o),
+      LDX: |o| self.LDX(o),
+      LDY: |o| self.LDY(o),
+      STA: |o| self.STA(o),
+      STX: |o| self.STX(o),
+      STY: |o| self.STY(o),
+      TAX: |o| self.TAX(o),
+      TAY: |o| self.TAY(o),
+      TXA: |o| self.TXA(o),
+      TYA: |o| self.TYA(o),
+      TSX: |o| self.TSX(o),
+      TXS: |o| self.TXS(o),
+      ADC: |o| self.ADC(o),
+      SBC: |o| self.SBC(o),
+      AND: |o| self.AND(o),
+      ORA: |o| self.ORA(o),
+      EOR: |o| self.EOR(o),
+      CMP: |o| self.CMP(o),
+      CPX: |o| self.CPX(o),
+      CPY: |o| self.CPY(o),
+      ASL: |o| self.ASL(o),
+      LSR: |o| self.LSR(o),
+      ROL: |o| self.ROL(o),
+      ROR: |o| self.ROR(o),
+      ASL_A: |o| self.ASL_A(o),
+      LSR_A: |o| self.LSR_A(o),
+      ROL_A: |o| self.ROL_A(o),
+      ROR_A: |o| self.ROR_A(o),
+      INC: |o| self.INC(o),
+      DEC: |o| self.DEC(o),
+      INX: |o| self.INX(o),
+      INY: |o| self.INY(o),
+      DEX: |o| self.DEX(o),
+      DEY: |o| self.DEY(o),
+      BCC: |o| self.BCC(o),
+      BCS: |o| self.BCS(o),
+      BEQ: |o| self.BEQ(o),
+      BNE: |o| self.BNE(o),
+      BMI: |o| self.BMI(o),
+      BPL: |o| self.BPL(o),
+      BVC: |o| self.BVC(o),
+      BVS: |o| self.BVS(o),
+      JMP: |o| self.JMP(o),
+      JSR: |o| self.JSR(o),
+      RTS: |o| self.RTS(o),
+      RTI: |o| self.RTI(o),
+      PHA: |o| self.PHA(o),
+      PHP: |o| self.PHP(o),
+      PLA: |o| self.PLA(o),
+      PLP: |o| self.PLP(o),
+      CLC: |o| self.CLC(o),
+      SEC: |o| self.SEC(o),
+      CLI: |o| self.CLI(o),
+      SEI: |o| self.SEI(o),
+      CLV: |o| self.CLV(o),
+      CLD: |o| self.CLD(o),
+      SED: |o| self.SED(o),
+      BIT: |o| self.BIT(o),
+      BRK: |o| self.BRK(o),
+      NOP: |o| self.NOP(o),
+      LAX: |o| self.LAX(o),
+      SAX: |o| self.SAX(o),
+      DCP: |o| self.DCP(o),
+      ISB: |o| self.ISB(o),
+      SLO: |o| self.SLO(o),
+      RLA: |o| self.RLA(o),
+      SRE: |o| self.SRE(o),
+      RRA: |o| self.RRA(o),
+      XXX: |o| self.XXX(o),
+    }
+    let ams = {
+      imm: || self.am_imm(),
+      zp: || self.am_zp(),
+      zpx: || self.am_zpx(),
+      zpy: || self.am_zpy(),
+      abs: || self.am_abs(),
+      abx: || self.am_abx(),
+      aby: || self.am_aby(),
+      ind: || self.am_ind(),
+      izx: || self.am_izx(),
+      izy: || self.am_izy(),
+      rel: || self.am_rel(),
+      imp: || self.am_imp(),
+    }
+    self.op_fn = OP_TABLE.map(|(f, _, _, _)| ops[f])
+    self.op_am = OP_TABLE.map(|(_, am, _, _)| ams[am])
+    self.op_cycles = OP_TABLE.map(|(_, _, c, _)| c)
+    self.op_extra = OP_TABLE.map(|(_, _, _, x)| x)
+  }
+
+  # ===== バス操作 =====
+  rd(a) {
+    self.bus.read(a)
+  }
+  wr(a, v) {
+    self.bus.write(a, v)
+  }
+  rd16(a) {
+    self.rd(a) | self.rd(a + 1 & 0xFFFF) << 8
+  }
+  # 上位バイトの読み出しでページを跨がない（6502 のバグ再現、am_ind で使用）
+  rd16_bug(a) {
+    let a2 = a & 0xFF00 | a + 1 & 0xFF
+    self.rd(a) | self.rd(a2) << 8
+  }
+  # ===== スタック操作 =====
+  # スタックは $0100〜$01FF の 256 バイト。S は下位 8 bit のオフセット。
+  push(v) {
+    self.wr(0x0100 | self.s, v)
+    self.s = self.s - 1 & 0xFF
+  }
+  pop() {
+    self.s = self.s + 1 & 0xFF
+    self.rd(0x0100 | self.s)
+  }
+  push16(v) {
+    self.push(v >> 8)    # 上位バイトを先に push（アドレスが大きい方）
+    self.push(v & 0xFF)  # 下位バイトが後（スタックは下に伸びる）
+  }
+  pop16() {
+    let lo = self.pop()
+    let hi = self.pop()
+    lo | hi << 8
+  }
+
+  set_flag(f, v) {
+    self.p = v ? self.p | f : self.p & ~f & 0xFF
+  }
+  get_flag(f) {
+    self.p & f != 0
+  }
+  set_zn(v) {
+    self.p = self.p & 0x7D | (v == 0 ? FZ : 0) | v & 0x80
+  }
+  fetch() {
+    let v = self.rd(self.pc)
+    self.pc = self.pc + 1 & 0xFFFF
+    v
+  }
+
+  # ===== RESET =====
+  # 電源 ON / RESET 信号で CPU は次の手順を踏む：
+  #   1. S を 3 引く（実機ではスタックを 3 回擬似 push する）
+  #   2. I フラグを立てる
+  #   3. PC を $FFFC-$FFFD から読み込む
+  #   4. 7 サイクル消費
+  reset() {
+    self.a = 0
+    self.x = 0
+    self.y = 0
+    self.s = 0xFD                # 0x00 から 3 引いた状態と等価
+    self.p = 0x24                # I=1, unused=1
+    self.pc = self.rd16(0xFFFC)  # リセットベクタ
+    self.cycles = 0
+    self.stall = 0
+    self.total_cycles = 7
+    self.nmi_pending = false
+    self.irq_pending = false
+  }
+
+  trigger_nmi() {
+    self.nmi_pending = true
+  }
+  trigger_irq() {
+    self.irq_pending = true
+  }
+  add_stall(n) {
+    self.stall += n
+  }
+  set_pc(pc) {
+    self.pc = pc
+  }
+  set_total_cycles(c) {
+    self.total_cycles = c
+  }
+
+  service_interrupt(vec) {
+    self.push16(self.pc)
+    self.push(self.p & ~FB & 0xFF | FU)
+    self.set_flag(FI, true)
+    self.pc = self.rd16(vec)
+    self.cycles += 7
+  }
+
+  # 1 命令（または割り込み・DMA ストール）を実行し、消費サイクル数を返す
+  step() {
+    if self.stall > 0 {
+      let n = self.stall
+      self.stall = 0
+      self.total_cycles += n
+      return n
+    }
+    self.cycles = 0
+    if self.nmi_pending {
+      self.nmi_pending = false
+      self.service_interrupt(0xFFFA)
+      self.total_cycles += self.cycles
+      return self.cycles
+    }
+    if self.irq_pending && self.p & FI == 0 {
+      self.irq_pending = false
+      self.service_interrupt(0xFFFE)
+      self.total_cycles += self.cycles
+      return self.cycles
+    }
+    self.irq_pending = false
+
+    if self.tracing {
+      self.build_trace()  # 命令実行前の状態を保存
+    }
+
+    let op = self.fetch()
+    self.crossed = false
+    let o = self.op_am[op]()
+    self.cycles = self.op_cycles[op]
+    if self.crossed && self.op_extra[op] {
+      self.cycles += 1
+    }
+    self.op_fn[op](o)
+    self.total_cycles += self.cycles
+    self.cycles
+  }
+
+  # ===== アドレッシングモード（実効アドレスを返す）=====
+  am_imm() {
+    let o = self.pc
+    self.pc = self.pc + 1 & 0xFFFF
+    o
+  }
+  am_zp() {
+    self.fetch()
+  }
+  am_zpx() {
+    self.fetch() + self.x & 0xFF
+  }
+  am_zpy() {
+    self.fetch() + self.y & 0xFF
+  }
+  am_abs() {
+    let o = self.rd16(self.pc)
+    self.pc = self.pc + 2 & 0xFFFF
+    o
+  }
+  am_abx() {
+    let base = self.rd16(self.pc)
+    self.pc = self.pc + 2 & 0xFFFF
+    let o = base + self.x & 0xFFFF
+    self.crossed = base & 0xFF00 != o & 0xFF00
+    o
+  }
+  am_aby() {
+    let base = self.rd16(self.pc)
+    self.pc = self.pc + 2 & 0xFFFF
+    let o = base + self.y & 0xFFFF
+    self.crossed = base & 0xFF00 != o & 0xFF00
+    o
+  }
+  am_ind() {
+    let ptr = self.rd16(self.pc)
+    self.pc = self.pc + 2 & 0xFFFF
+    self.rd16_bug(ptr)
+  }
+  am_izx() {
+    let z = self.fetch() + self.x & 0xFF
+    self.rd(z) | self.rd(z + 1 & 0xFF) << 8
+  }
+  am_izy() {
+    let z = self.fetch()
+    let base = self.rd(z) | self.rd(z + 1 & 0xFF) << 8
+    let o = base + self.y & 0xFFFF
+    self.crossed = base & 0xFF00 != o & 0xFF00
+    o
+  }
+  am_rel() {
+    let v = self.fetch()
+    let off = v < 0x80 ? v : v - 0x100
+    self.pc + off & 0xFFFF
+  }
+  am_imp() {
+    0
+  }
+
+  # ===== 命令 =====
+  LDA(o) {
+    self.a = self.rd(o)
+    self.set_zn(self.a)
+  }
+  LDX(o) {
+    self.x = self.rd(o)
+    self.set_zn(self.x)
+  }
+  LDY(o) {
+    self.y = self.rd(o)
+    self.set_zn(self.y)
+  }
+  STA(o) {
+    self.wr(o, self.a)
+  }
+  STX(o) {
+    self.wr(o, self.x)
+  }
+  STY(o) {
+    self.wr(o, self.y)
+  }
+  TAX(o) {
+    self.x = self.a
+    self.set_zn(self.x)
+  }
+  TAY(o) {
+    self.y = self.a
+    self.set_zn(self.y)
+  }
+  TXA(o) {
+    self.a = self.x
+    self.set_zn(self.a)
+  }
+  TYA(o) {
+    self.a = self.y
+    self.set_zn(self.a)
+  }
+  TSX(o) {
+    self.x = self.s
+    self.set_zn(self.x)
+  }
+  TXS(o) {
+    self.s = self.x
+  }
+
+  # A + M + C。SBC は M をビット反転して同じ加算器に通す
+  add_with_carry(m) {
+    let s = self.a + m + (self.p & FC)
+    self.set_flag(FC, s > 0xFF)
+    self.set_flag(FV, (self.a ^ s) & (m ^ s) & 0x80 != 0)
+    self.a = s & 0xFF
+    self.set_zn(self.a)
+  }
+  ADC(o) {
+    self.add_with_carry(self.rd(o))
+  }
+  SBC(o) {
+    self.add_with_carry(~self.rd(o) & 0xFF)  # ADC との違いはここだけ（M をビット反転）
+  }
+
+  cmp_impl(reg, o) {
+    let m = self.rd(o)
+    self.set_flag(FC, reg >= m)
+    self.set_zn(reg - m & 0xFF)
+  }
+  CMP(o) {
+    self.cmp_impl(self.a, o)
+  }
+  CPX(o) {
+    self.cmp_impl(self.x, o)
+  }
+  CPY(o) {
+    self.cmp_impl(self.y, o)
+  }
+
+  AND(o) {
+    self.a &= self.rd(o)
+    self.set_zn(self.a)
+  }
+  ORA(o) {
+    self.a |= self.rd(o)
+    self.set_zn(self.a)
+  }
+  EOR(o) {
+    self.a ^= self.rd(o)
+    self.set_zn(self.a)
+  }
+
+  ASL_A(o) {
+    self.set_flag(FC, self.a & 0x80 != 0)
+    self.a = self.a << 1 & 0xFF
+    self.set_zn(self.a)
+  }
+  # RMW シフト系（ASL/LSR/ROL/ROR）の共通処理: メモリを読み、シフトして
+  # キャリーを立て、書き戻して結果を返す。公式命令はそのまま set_zn するだけ、
+  # 非公式の組み合わせ命令（SLO/SRE/RLA/RRA）は返り値を A と合成してから
+  # set_zn する。
+  asl_impl(o) {
+    mut v = self.rd(o)
+    self.set_flag(FC, v & 0x80 != 0)
+    v = v << 1 & 0xFF
+    self.wr(o, v)
+    v
+  }
+  ASL(o) {
+    self.set_zn(self.asl_impl(o))
+  }
+  LSR_A(o) {
+    self.set_flag(FC, self.a & 1 != 0)
+    self.a >>= 1
+    self.set_zn(self.a)
+  }
+  lsr_impl(o) {
+    mut v = self.rd(o)
+    self.set_flag(FC, v & 1 != 0)
+    v >>= 1
+    self.wr(o, v)
+    v
+  }
+  LSR(o) {
+    self.set_zn(self.lsr_impl(o))
+  }
+  ROL_A(o) {
+    let c = self.p & FC
+    self.set_flag(FC, self.a & 0x80 != 0)
+    self.a = (self.a << 1 | c) & 0xFF
+    self.set_zn(self.a)
+  }
+  rol_impl(o) {
+    mut v = self.rd(o)
+    let c = self.p & FC
+    self.set_flag(FC, v & 0x80 != 0)
+    v = (v << 1 | c) & 0xFF
+    self.wr(o, v)
+    v
+  }
+  ROL(o) {
+    self.set_zn(self.rol_impl(o))
+  }
+  ROR_A(o) {
+    let c = self.p & FC
+    self.set_flag(FC, self.a & 1 != 0)
+    self.a = self.a >> 1 | c << 7
+    self.set_zn(self.a)
+  }
+  ror_impl(o) {
+    mut v = self.rd(o)
+    let c = self.p & FC
+    self.set_flag(FC, v & 1 != 0)
+    v = v >> 1 | c << 7
+    self.wr(o, v)
+    v
+  }
+  ROR(o) {
+    self.set_zn(self.ror_impl(o))
+  }
+
+  INC(o) {
+    let v = self.rd(o) + 1 & 0xFF
+    self.wr(o, v)
+    self.set_zn(v)
+  }
+  DEC(o) {
+    let v = self.rd(o) - 1 & 0xFF
+    self.wr(o, v)
+    self.set_zn(v)
+  }
+  INX(o) {
+    self.x = self.x + 1 & 0xFF
+    self.set_zn(self.x)
+  }
+  INY(o) {
+    self.y = self.y + 1 & 0xFF
+    self.set_zn(self.y)
+  }
+  DEX(o) {
+    self.x = self.x - 1 & 0xFF
+    self.set_zn(self.x)
+  }
+  DEY(o) {
+    self.y = self.y - 1 & 0xFF
+    self.set_zn(self.y)
+  }
+
+  branch_if(taken) {
+    let v = self.fetch()
+    if taken {
+      let off = v < 0x80 ? v : v - 0x100
+      let old = self.pc
+      self.pc = old + off & 0xFFFF
+      self.cycles += 1  # 分岐成立で +1
+      if old & 0xFF00 != self.pc & 0xFF00 {
+        self.cycles += 1  # ページ跨ぎでもう +1
+      }
+    }
+  }
+  BCC(o) {
+    self.branch_if(self.p & FC == 0)
+  }
+  BCS(o) {
+    self.branch_if(self.p & FC != 0)
+  }
+  BNE(o) {
+    self.branch_if(self.p & FZ == 0)
+  }
+  BEQ(o) {
+    self.branch_if(self.p & FZ != 0)
+  }
+  BPL(o) {
+    self.branch_if(self.p & FN == 0)
+  }
+  BMI(o) {
+    self.branch_if(self.p & FN != 0)
+  }
+  BVC(o) {
+    self.branch_if(self.p & FV == 0)
+  }
+  BVS(o) {
+    self.branch_if(self.p & FV != 0)
+  }
+
+  JMP(o) {
+    self.pc = o
+  }
+  JSR(o) {
+    self.push16(self.pc - 1 & 0xFFFF)  # 6502 流：戻り先 - 1 を push
+    self.pc = o
+  }
+  RTS(o) {
+    self.pc = self.pop16() + 1 & 0xFFFF
+  }
+  RTI(o) {
+    self.p = self.pop() & ~FB & 0xFF | FU
+    self.pc = self.pop16()
+  }
+
+  PHA(o) {
+    self.push(self.a)
+  }
+  PLA(o) {
+    self.a = self.pop()
+    self.set_zn(self.a)
+  }
+  PHP(o) {
+    self.push(self.p | FB | FU)
+  }
+  PLP(o) {
+    self.p = self.pop() & ~FB & 0xFF | FU
+  }
+
+  CLC(o) {
+    self.set_flag(FC, false)
+  }
+  SEC(o) {
+    self.set_flag(FC, true)
+  }
+  CLI(o) {
+    self.set_flag(FI, false)
+  }
+  SEI(o) {
+    self.set_flag(FI, true)
+  }
+  CLV(o) {
+    self.set_flag(FV, false)
+  }
+  CLD(o) {
+    self.set_flag(FD, false)
+  }
+  SED(o) {
+    self.set_flag(FD, true)
+  }
+
+  BIT(o) {
+    let m = self.rd(o)
+    self.set_flag(FZ, self.a & m == 0)
+    self.set_flag(FV, m & 0x40 != 0)
+    self.set_flag(FN, m & 0x80 != 0)
+  }
+  BRK(o) {
+    self.pc = self.pc + 1 & 0xFFFF  # BRK の後の 1 バイトはパディング
+    self.push16(self.pc)
+    self.push(self.p | FB | FU)
+    self.set_flag(FI, true)
+    self.pc = self.rd16(0xFFFE)
+  }
+  NOP(o) {
+    # ページ跨ぎサイクルは step() 側で加算される
+  }
+
+  # LAX = LDA + LDX（同時に A と X に読む）
+  LAX(o) {
+    self.a = self.rd(o)
+    self.x = self.a
+    self.set_zn(self.a)
+  }
+  # SAX = store (A & X)
+  SAX(o) {
+    self.wr(o, self.a & self.x)
+  }
+  # DCP = DEC + CMP
+  DCP(o) {
+    let v = self.rd(o) - 1 & 0xFF
+    self.wr(o, v)
+    self.set_flag(FC, self.a >= v)
+    self.set_zn(self.a - v & 0xFF)
+  }
+  # ISB = INC + SBC
+  ISB(o) {
+    let v = self.rd(o) + 1 & 0xFF
+    self.wr(o, v)
+    self.add_with_carry(~v & 0xFF)
+  }
+  # SLO = ASL + ORA
+  SLO(o) {
+    self.a |= self.asl_impl(o)
+    self.set_zn(self.a)
+  }
+  # RLA = ROL + AND
+  RLA(o) {
+    self.a &= self.rol_impl(o)
+    self.set_zn(self.a)
+  }
+  # SRE = LSR + EOR
+  SRE(o) {
+    self.a ^= self.lsr_impl(o)
+    self.set_zn(self.a)
+  }
+  # RRA = ROR + ADC
+  RRA(o) {
+    self.add_with_carry(self.ror_impl(o))
+  }
+
+  # 未定義 opcode（何もしない）
+  XXX(o) {
+    # TODO: 残りの非公式
+  }
+
+  # ===== nestest.log 互換トレース（docs/06 参照） =====
+
+  enable_trace(on) {
+    self.tracing = on
+  }
+
+  # 1 命令実行し、トレース有効ならその 1 行（改行なし）を返す
+  step_with_trace() {
+    self.step()
+    self.tracing ? self.format_trace(self.last_trace) : nil
+  }
+
+  build_trace() {
+    let pc = self.pc
+    let op = self.bus.read(pc)
+    let (fname, am, _, _) = OP_TABLE[op]
+    # 分岐命令はテーブル上 imp 登録（オフセットは branch_if 内で読む）だが、
+    # 実際は 2 バイト命令なのでトレース用に補正する
+    let is_branch = BRANCHES.contains(fname)
+    let n_bytes = is_branch ? 2 : AM_BYTES[am]
+    let bytes = iota(n_bytes).map(|i| self.bus.read(pc + i & 0xFFFF))
+
+    let mn = mnemonic(fname)
+    let b1 = n_bytes > 1 ? bytes[1] : 0
+    let b2 = n_bytes > 2 ? bytes[2] : 0
+    let addr16 = b1 | b2 << 8
+
+    let unofficial = mn.starts_with('*') || UNOFFICIAL_OPS.contains(op)
+    let name = mn.strip_prefix('*')
+
+    # メモリ参照注釈用の peek（read は本書段階では副作用なし）
+    let peek = |a| self.bus.read(a)
+    let peek_zp16 = |zp| peek(zp) | peek(zp + 1 & 0xFF) << 8  # 6502 zero-page wrap-around
+    let off = b1 < 0x80 ? b1 : b1 - 0x100
+    let x = self.x
+    let y = self.y
+
+    let disasm = cond {
+      is_branch || am == 'rel' => "{name} ${hex4((pc + 2 + off) & 0xFFFF)}",
+      am == 'imp' => fname.ends_with('_A') ? "{name} A" : name,
+      am == 'imm' => "{name} #${hex2(b1)}",
+      am == 'zp' => "{name} ${hex2(b1)} = {hex2(peek(b1))}",
+      am == 'zpx' => {
+        let eff = b1 + x & 0xFF
+        "{name} ${hex2(b1)},X @ {hex2(eff)} = {hex2(peek(eff))}"
+      },
+      am == 'zpy' => {
+        let eff = b1 + y & 0xFF
+        "{name} ${hex2(b1)},Y @ {hex2(eff)} = {hex2(peek(eff))}"
+      },
+      am == 'abs' => if fname == 'JMP' || fname == 'JSR' {
+        "{name} ${hex4(addr16)}"
+      } else {
+        "{name} ${hex4(addr16)} = {hex2(peek(addr16))}"
+      },
+      am == 'abx' => {
+        let eff = addr16 + x & 0xFFFF
+        "{name} ${hex4(addr16)},X @ {hex4(eff)} = {hex2(peek(eff))}"
+      },
+      am == 'aby' => {
+        let eff = addr16 + y & 0xFFFF
+        "{name} ${hex4(addr16)},Y @ {hex4(eff)} = {hex2(peek(eff))}"
+      },
+      am == 'ind' => {
+        # JMP ($XXXX) — 6502 のページ跨ぎバグも再現
+        let hi = addr16 & 0xFF00 | addr16 + 1 & 0xFF
+        let target = peek(addr16) | peek(hi) << 8
+        "{name} (${hex4(addr16)}) = {hex4(target)}"
+      },
+      am == 'izx' => {
+        let ptr = b1 + x & 0xFF
+        let eff = peek_zp16(ptr)
+        "{name} (${hex2(b1)},X) @ {hex2(ptr)} = {hex4(eff)} = {hex2(peek(eff))}"
+      },
+      am == 'izy' => {
+        let base = peek_zp16(b1)
+        let eff = base + y & 0xFFFF
+        "{name} (${hex2(b1)}),Y = {hex4(base)} @ {hex4(eff)} = {hex2(peek(eff))}"
+      },
+      _ => name,
+    }
+
+    self.last_trace = {
+      pc: pc,
+      bytes: bytes,
+      unofficial: unofficial,
+      disasm: disasm,
+      a: self.a,
+      x: x,
+      y: y,
+      p: self.p,
+      s: self.s,
+      total_cycles: self.total_cycles,
+    }
+  }
+
+  format_trace(t) {
+    let ops = t.bytes.map(|b| "{hex2(b)} ").join('')
+    # PPU 位置は CPU サイクル × 3 から導出（PPU 未実装段階のフォールバック）
+    let ppu_clock = t.total_cycles * 3
+    let ppu_line = (ppu_clock / 341) % 262
+    let ppu_dot = ppu_clock % 341
+    let prefix = t.unofficial ? '*' : ' '
+    let regs = "A:{hex2(t.a)} X:{hex2(t.x)} Y:{hex2(t.y)} P:{hex2(t.p)} SP:{hex2(t.s)}"
+    "{hex4(t.pc)}  {ops:<9}{prefix}{t.disasm:<32}{regs} PPU:{ppu_line:>3},{ppu_dot:>3} CYC:{t.total_cycles}"
+  }
+
+  # ===== セーブステート（第 19 章）=====
+  serialize(w) {
+    w.u16(self.pc)
+    w.u8(self.a)
+    w.u8(self.x)
+    w.u8(self.y)
+    w.u8(self.s)
+    w.u8(self.p)
+    w.i64(self.cycles)
+    w.i64(self.total_cycles)
+    w.i64(self.stall)
+    w.bool(self.nmi_pending)
+    w.bool(self.irq_pending)
+  }
+  deserialize(r) {
+    self.pc = r.u16()
+    self.a = r.u8()
+    self.x = r.u8()
+    self.y = r.u8()
+    self.s = r.u8()
+    self.p = r.u8()
+    self.cycles = r.i64()
+    self.total_cycles = r.i64()
+    self.stall = r.i64()
+    self.nmi_pending = r.bool()
+    self.irq_pending = r.bool()
+  }
+}
+
+export {CPU}

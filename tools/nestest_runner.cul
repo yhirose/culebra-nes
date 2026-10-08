@@ -1,0 +1,26 @@
+# nestest 自動テスト。my.log を出力し $0002/$0003 を確認する。docs/06-07 参照。
+#
+#   culebra --jit tools/nestest_runner.cul [roms/nestest.nes]
+
+import cart from '../nes/cartridge.cul'
+import mapper from '../nes/mapper.cul'
+import bus_mod from '../nes/bus.cul'
+import cpu_mod from '../nes/cpu.cul'
+
+let rom = Sys.argv.get(0, 'nestest.nes')
+let c = cart.load_ines(rom)
+let m = mapper.create(c)
+let bus = bus_mod.Bus(m)
+let cpu = cpu_mod.CPU(bus)
+cpu.reset()
+cpu.set_pc(0xC000)       # 自動テストモードのエントリ
+cpu.set_total_cycles(7)  # 公式ログは 7 から始まる
+
+cpu.enable_trace(true)
+let lines = iota(8991).map(|_| cpu.step_with_trace())
+FS.write('my.log', lines.join("\n") + "\n")
+
+let err1 = bus.read(0x0002)
+let err2 = bus.read(0x0003)
+println("nestest result: {err1:02X} {err2:02X}  (expected 00 00)")
+Sys.exit(err1 == 0 && err2 == 0 ? 0 : 1)

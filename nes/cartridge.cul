@@ -1,0 +1,101 @@
+# iNES ROM ローダ。docs/02 参照。
+#
+# バイト列はすべて 0-255 の Long を並べた Array で持つ（C++ 版の
+# std::vector<uint8_t> に相当）。
+
+# ネームテーブルのミラーリング方式（C++ 版の enum class Mirroring）
+let HORIZONTAL = 0
+let VERTICAL = 1
+let FOUR_SCREEN = 2
+let ONE_SCREEN_LOW = 3
+let ONE_SCREEN_HIGH = 4
+
+class Cartridge {
+  prg_rom = []
+  chr_rom = []
+  chr_ram = []
+  sram = []
+  mapper_id: Long = 0
+  mirroring: Long = HORIZONTAL
+  has_battery: Bool = false
+  has_trainer: Bool = false
+  nes2: Bool = false
+  new() {}
+}
+
+# ROM ファイルを読み込んで Cartridge を返す
+fn load_ines(path) {
+  if !FS.exists(path) {
+    throw "cannot open ROM: {path}"
+  }
+  let data = FS.read(path).bytes().collect()
+  if data.size() < 16 ||
+      data[0] != 0x4E ||
+      data[1] != 0x45 ||
+      data[2] != 0x53 ||
+      data[3] != 0x1A {
+    throw 'not an iNES ROM'
+  }
+
+  let c = Cartridge()
+  let prg_banks = data[4]
+  let chr_banks = data[5]
+  let flag6 = data[6]
+  let flag7 = data[7]
+
+  c.has_trainer = flag6 & 0x04 != 0
+  c.has_battery = flag6 & 0x02 != 0
+  let four_screen = flag6 & 0x08 != 0
+  let vmirror = flag6 & 0x01 != 0
+
+  c.mirroring = cond {
+    four_screen => FOUR_SCREEN,
+    vmirror => VERTICAL,
+    _ => HORIZONTAL,
+  }
+
+  c.mapper_id = flag6 >> 4 | flag7 & 0xF0
+  c.nes2 = flag7 & 0x0C == 0x08
+
+  mut pos = 16
+  if c.has_trainer {
+    pos += 512
+  }
+
+  let prg_size = prg_banks * 16 * 1024
+  c.prg_rom = data.slice(pos, pos + prg_size)
+  pos += prg_size
+
+  if chr_banks > 0 {
+    let chr_size = chr_banks * 8 * 1024
+    c.chr_rom = data.slice(pos, pos + chr_size)
+  } else {
+    c.chr_ram = repeat(8 * 1024, 0)
+  }
+  c
+}
+
+# $6000-$7FFF のセーブ/ワーク RAM 窓。NROM/MMC1/MMC3 の cpu_read/cpu_write で
+# 共通のため、ここに 1 箇所だけ置く。範囲外なら nil / false を返す。
+fn sram_read(c, a) {
+  a >= 0x6000 && a < 0x8000 ? c.sram[a - 0x6000] : nil
+}
+fn sram_write(c, a, v) {
+  if a >= 0x6000 && a < 0x8000 {
+    c.sram[a - 0x6000] = v
+    return true
+  }
+  false
+}
+
+export {
+  Cartridge,
+  load_ines,
+  HORIZONTAL,
+  VERTICAL,
+  FOUR_SCREEN,
+  ONE_SCREEN_LOW,
+  ONE_SCREEN_HIGH,
+  sram_read,
+  sram_write
+}

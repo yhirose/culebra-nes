@@ -1,0 +1,12 @@
+# ビルド成果物
+build/
+
+# テスト用 ROM（tools/fetch_roms.cul で取得する。README 参照）
+roms/
+
+# 実行時に作られるファイル
+my.log
+*.sav
+*.st1
+out.png
+.DS_Store

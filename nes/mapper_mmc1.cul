@@ -1,0 +1,136 @@
+# Mapper 1 (MMC1)。docs/14 参照。
+
+import cart from './cartridge.cul'
+
+class MMC1 {
+  sr: Long = 0x10    # 0x10 = 5 回計数用の番兵 bit
+  ctrl: Long = 0x0C  # 電源オン時は mode 3 (下位切替/上位固定)
+  chr0: Long = 0
+  chr1: Long = 0
+  prg: Long = 0
+  new(.c) {
+    c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
+    if c.chr_rom.empty() && c.chr_ram.empty() {
+      c.chr_ram = repeat(8 * 1024, 0)
+    }
+    self.prg_banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
+    self.has_chr_rom = !c.chr_rom.empty()
+  }
+
+  cpu_read(a) {
+    let s = cart.sram_read(self.c, a)  # カートリッジ上のセーブ/ワーク RAM
+    if s != nil {
+      return s
+    }
+    if a >= 0x8000 {
+      return self.c.prg_rom[self.map_prg(a)]  # モード依存の変換は map_prg に集約
+    }
+    0
+  }
+
+  cpu_write(a, v) {
+    if cart.sram_write(self.c, a, v) {
+      return
+    }
+    if a < 0x8000 {
+      return
+    }
+    if v & 0x80 != 0 {
+      # bit7 付き write はシフトレジスタのリセット
+      self.sr = 0x10
+      self.ctrl |= 0x0C  # PRG モードも既定 (mode 3) に戻す
+      return
+    }
+    let last = self.sr & 1 != 0            # 番兵 bit が bit0 まで来ていれば今回が 5 回目
+    self.sr = self.sr >> 1 | (v & 1) << 4  # v の bit0 を上から詰める (LSB first)
+    if last {
+      # 5 回目のアドレスで書き込み先が決まる
+      match a >> 13 & 3 {
+        0 => self.ctrl = self.sr & 0x1F,  # $8000-$9FFF: control (ミラーリング + PRG/CHR モード)
+        1 => self.chr0 = self.sr & 0x1F,  # $A000-$BFFF: CHR バンク 0
+        2 => self.chr1 = self.sr & 0x1F,  # $C000-$DFFF: CHR バンク 1
+        _ => self.prg = self.sr & 0x0F,   # $E000-$FFFF: PRG バンク
+      }
+      self.sr = 0x10  # 番兵を戻して次の 5 回計数へ
+    }
+  }
+
+  ppu_read(a) {
+    let off = self.map_chr(a)
+    if self.has_chr_rom {
+      return self.c.chr_rom[off]
+    }
+    self.c.chr_ram[off & 0x1FFF]  # CHR RAM 型は 8KB に丸めて参照
+  }
+  ppu_write(a, v) {
+    if !self.has_chr_rom {
+      self.c.chr_ram[self.map_chr(a) & 0x1FFF] = v  # CHR RAM 型のみ書き込み可
+    }
+  }
+
+  # control の bit0-1 で 4 種を動的に切替（ヘッダの固定値は使わない）
+  mirroring() {
+    match self.ctrl & 3 {
+      0 => cart.ONE_SCREEN_LOW,
+      1 => cart.ONE_SCREEN_HIGH,
+      2 => cart.VERTICAL,
+      _ => cart.HORIZONTAL,
+    }
+  }
+
+  irq_pending() {
+    false
+  }
+  clear_irq() {}
+  ppu_a12(level) {}  # A12 を使わないマッパーは何もしない
+
+  # セーブステート（第 19 章）: シフトレジスタと 4 本の内部レジスタ
+  serialize(w) {
+    w.u8(self.sr)
+    w.u8(self.ctrl)
+    w.u8(self.chr0)
+    w.u8(self.chr1)
+    w.u8(self.prg)
+  }
+  deserialize(r) {
+    self.sr = r.u8()
+    self.ctrl = r.u8()
+    self.chr0 = r.u8()
+    self.chr1 = r.u8()
+    self.prg = r.u8()
+  }
+
+  # control の bit2-3 (PRG モード) に従い CPU アドレスを ROM オフセットへ変換
+  map_prg(a) {
+    let mode = self.ctrl >> 2 & 3
+    let off = a - 0x8000
+    let bank = self.prg & 0x0F
+    if mode <= 1 {
+      # 32KB 切替: 偶数バンク始まりで 16KB×2 を連続使用
+      return (bank & 0xFE) * 0x4000 + off
+    }
+    if mode == 2 {
+      # 下位固定 / 上位切替
+      if off < 0x4000 {
+        return off  # $8000-: バンク 0 固定
+      }
+      return bank * 0x4000 + (off - 0x4000)
+    }
+    # 下位切替 / 上位最終バンク固定
+    if off < 0x4000 {
+      return bank * 0x4000 + off
+    }
+    (self.prg_banks - 1) * 0x4000 + (off - 0x4000)
+  }
+  # control の bit4 (CHR モード) に従い PPU アドレスを変換
+  map_chr(a) {
+    if self.ctrl & 0x10 != 0 {
+      # 4KB × 2: chr0/chr1 を独立に選べる
+      let b = a < 0x1000 ? self.chr0 : self.chr1
+      return b * 0x1000 + (a & 0x0FFF)
+    }
+    (self.chr0 & 0x1E) * 0x1000 + a  # 8KB: 偶数バンク始まりで 4KB×2 を連続使用
+  }
+}
+
+export {MMC1}

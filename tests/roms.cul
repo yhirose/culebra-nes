@@ -1,0 +1,41 @@
+# テスト共通: roms/ ディレクトリのパスを引く（culebra test をどこから実行しても動くように）
+
+let ROM_DIR = FS.normpath(FS.join(FS.dirname(Sys.script), '..', 'roms'))
+
+fn rom(name) {
+  let path = FS.join(ROM_DIR, name)
+  # ROM はリポジトリに含めていない。無いときは取得方法が分かるように落とす
+  throw "roms/{name} がありません。culebra tools/fetch_roms.cul で取得してください" unless FS.is_file(path)
+  path
+}
+
+# blargg 系テスト ROM の結果プロトコル: $6001-$6003 = DE B0 61 が署名、
+# $6000 が 0x80 の間は実行中、それ未満になったら結果コード（0 = 成功）。
+# $6004 からは結果メッセージの文字列（NUL 終端）。
+fn run_blargg(sys, max_frames) {
+  let sram = sys.cart.sram
+  for _ in 0..max_frames {
+    sys.run_frame()
+    if sram[1] == 0xDE && sram[2] == 0xB0 && sram[3] == 0x61 && sram[0] < 0x80 {
+      break
+    }
+  }
+  mut text = []
+  mut i = 4
+  while sram[i] != 0 {
+    text.push(sram[i])
+    i += 1
+  }
+  (sram[0], String.from_bytes(text).trim())
+}
+
+# 32bit FNV-1a（ARGB 1 ピクセルを 1 単位として混ぜる）。C++ 版の参照値と同じ計算
+fn fb_hash(fb) {
+  mut h = 2166136261
+  for v in fb {
+    h = (h ^ v) * 16777619 & 0xFFFFFFFF
+  }
+  h
+}
+
+export {rom, run_blargg, fb_hash}

@@ -1,0 +1,221 @@
+# NES エミュレータのフロントエンド（C++ 版 main.cpp の Culebra 移植）。docs/18-19 参照。
+#
+# C++ 版の SDL2 の代わりに Culebra 標準の Canvas を使う。Canvas.run が毎フレーム
+# tick を呼び、tick の中で「入力 → 1 フレーム実行 → 描画 → 音」を 1 周する。
+#
+#   culebra build main.cul -o build/nes && ./build/nes roms/spritecans.nes   # おすすめ（先に mkdir build）
+#   culebra --jit main.cul roms/spritecans.nes                               # 起動に数十秒かかる
+#
+# 操作:
+#   矢印キー = 十字キー / Z = A / X = B / Enter = START / Space = SELECT
+#   Tab(押している間) = ターボ / R(押している間) = 巻き戻し
+#   F1 = パターンテーブル表示 / F5 = セーブ / F8 = ロード / F9 = リセット / Esc = 終了
+#   ゲームパッドも使える（左スティックも十字キー扱い）
+#
+# 動作確認用オプション（CULEBRA_CANVAS_HEADLESS=1 と組み合わせるとウィンドウなしで動く）:
+#   --frames N    N フレームで終了する
+#   --shot PATH   終了時の画面を PNG で保存する
+
+import system from './nes/system.cul'
+import palette from './nes/palette.cul'
+import ctl from './nes/controller.cul'
+import apu_mod from './nes/apu.cul'
+
+# ---- コマンドライン ----------------------------------------------------------
+fn parse_args(argv) {
+  let opts = {mut rom: nil, mut frames: 0, mut shot: nil}
+  mut i = 0
+  while i < argv.size() {
+    let a = argv[i]
+    if a == '--frames' && i + 1 < argv.size() {
+      opts.frames = to_long(argv[i + 1])
+      i += 2
+    } else if a == '--shot' && i + 1 < argv.size() {
+      opts.shot = argv[i + 1]
+      i += 2
+    } else {
+      opts.rom = a
+      i += 1
+    }
+  }
+  opts
+}
+
+let opts = parse_args(Sys.argv)
+if opts.rom == nil {
+  IO.eprintln('usage: nes <rom> [--frames N] [--shot out.png]')
+  Sys.exit(1)
+}
+let rom_path = opts.rom
+let sys = system.System(rom_path)
+
+# ---- 入力 ----------------------------------------------------------------------
+# キーボード → NES のボタンビット。C++ 版の SELECT は右 Shift だが、Canvas.key は
+# 修飾キーを名前で引けないので Space に割り当てる。
+let KEY_MAP = [
+  ('z', ctl.BTN_A),
+  ('x', ctl.BTN_B),
+  ('enter', ctl.BTN_START),
+  ('space', ctl.BTN_SELECT),
+  ('up', ctl.BTN_UP),
+  ('down', ctl.BTN_DOWN),
+  ('left', ctl.BTN_LEFT),
+  ('right', ctl.BTN_RIGHT),
+]
+
+fn poll_keys() {
+  KEY_MAP.reduce(0, |b, (k, bit)| Canvas.key(k) ? b | bit : b)
+}
+
+let PAD_MAP = [
+  (Canvas.PAD_A, ctl.BTN_A),
+  (Canvas.PAD_B, ctl.BTN_B),
+  (Canvas.PAD_SELECT, ctl.BTN_SELECT),
+  (Canvas.PAD_START, ctl.BTN_START),
+  (Canvas.PAD_UP, ctl.BTN_UP),
+  (Canvas.PAD_DOWN, ctl.BTN_DOWN),
+  (Canvas.PAD_LEFT, ctl.BTN_LEFT),
+  (Canvas.PAD_RIGHT, ctl.BTN_RIGHT),
+]
+let DEAD = 8000.0 / 32767.0  # 左スティックのデッドゾーン（C++ 版の 8000 と同じ割合）
+
+# ゲームパッドの現在の押下状態を NES のボタンビットにまとめる（未接続なら 0）
+fn poll_gamepad() {
+  if !Canvas.pad_available() {
+    return 0
+  }
+  mut b = PAD_MAP.reduce(
+    0,
+    |acc, (p, bit)| Canvas.pad_held(p) ? acc | bit : acc,
+  )
+  # 左スティックも十字キーとして扱う
+  let lx = Canvas.pad_axis(Canvas.AXIS_LX)
+  let ly = Canvas.pad_axis(Canvas.AXIS_LY)
+  b |= ctl.BTN_LEFT if lx < -DEAD
+  b |= ctl.BTN_RIGHT if lx > DEAD
+  b |= ctl.BTN_UP if ly < -DEAD
+  b |= ctl.BTN_DOWN if ly > DEAD
+  b
+}
+
+# ---- 描画 ----------------------------------------------------------------------
+# PPU のフレームバッファは「色番号 | 強調ビット << 6」なので、512 色の
+# パレット付きスプライトとして毎フレーム 1 回で転送できる。
+let SCREEN_PALETTE = palette.ARGB_TABLE.map(|c| Canvas.rgba(
+  c >> 16 & 0xFF,
+  c >> 8 & 0xFF,
+  c & 0xFF,
+))
+let GRAY = [
+  Canvas.rgba(0, 0, 0),
+  Canvas.rgba(0x55, 0x55, 0x55),
+  Canvas.rgba(0xAA, 0xAA, 0xAA),
+  Canvas.rgba(0xFF, 0xFF, 0xFF),
+]
+
+fn draw_screen() {
+  Canvas
+    .Sprite
+    .new(sys.frame_indices(), system.WIDTH, system.HEIGHT, SCREEN_PALETTE)
+    .draw(0, 0)
+}
+
+# パターンテーブルビューア（第 19 章）。C++ 版は別ウィンドウに縦 2 枚で出すが、
+# Canvas はウィンドウが 1 枚なので、$0000 と $1000 を横に並べて画面上部に重ねる。
+fn draw_pattern_tables() {
+  let spr = Canvas.Sprite.new(sys.debug_pattern_table(), 128, 256, GRAY)
+  spr.draw_sub(0, 0, 0, 0, 128, 128)      # テーブル 0（$0000）
+  spr.draw_sub(128, 0, 0, 128, 128, 128)  # テーブル 1（$1000）
+}
+
+# ---- 音 ------------------------------------------------------------------------
+# APU の非線形ミキサ（run(n) の表引き版）が作る実サンプル列を、C++ 版と同じ
+# 波形のまま Audio.PCM でストリーム再生する。tone の内蔵シンセによる近似と
+# 違い、DMC（サンプル再生）も含めた全チャンネルがそのまま鳴る。
+#
+# 1 tick で作られるサンプル数（≈735 @ 44.1kHz/60fps）は push が一度に
+# 取ってくれる量と必ずしも一致しないので、取り切れなかった分は pcm_pending に
+# 残し、次の tick の分と合わせて続きから push する。
+let PCM_BUFFER = 1024  # Audio.PCM.new の buffer。1024 が既定の目安（docs/stdlib.md 参照）
+sys.apu.capture_samples = true
+let pcm = Audio.PCM.new(apu_mod.SAMPLE_RATE, 1, PCM_BUFFER)
+pcm.play()
+mut pcm_pending = []
+
+fn pump_audio() {
+  pcm_pending.extend(sys.take_audio())
+  let took = pcm.push(pcm_pending)
+  pcm_pending = pcm_pending.slice(took, pcm_pending.size()) if took > 0
+  pcm.submit()
+}
+
+# ---- メインループ --------------------------------------------------------------
+let REWIND_MAX = 300  # 巻き戻し（第 19 章）: 約 5 秒ぶん（1 ステート ≈ 136KB × 300 ≈ 40MB）
+let state_path = rom_path + '.st1'
+
+mut rewind_buf = Deque.new()
+mut show_patterns = false
+mut turbo = false
+mut frame_count = 0
+mut fps_frames = 0
+mut fps_last = Time.monotonic()
+
+Canvas.title('NES')
+Canvas.run(system.WIDTH, system.HEIGHT, fn () {
+  # イベント処理: その場で押されたキー（ホットキー）と、押しっぱなしのキー
+  for k in Canvas.key_queue() {
+    match k {
+      'escape' => Canvas.quit(),
+      'f1' => show_patterns = !show_patterns,
+      'f5' => sys.save_state(state_path),  # いまの状態を丸ごと保存
+      'f8' => sys.load_state(state_path),  # 保存した瞬間に巻き戻す
+      'f9' => sys.reset(),
+      _ => nil,
+    }
+  }
+  let want_turbo = Canvas.key('tab')  # 押している間だけターボ（フレームレート上限を外す）
+  if want_turbo != turbo {
+    turbo = want_turbo
+    Canvas.target_fps(turbo ? 0 : 60)
+    # ターボ中はフレームが実時間より速く進むので、サンプルを作り続けると
+    # pcm_pending が際限なく溜まる。ターボの間は生成自体を止める。
+    sys.apu.capture_samples = !turbo
+  }
+  sys.set_pad1(poll_keys() | poll_gamepad())
+
+  # R を押している間は巻き戻し（リングバッファから 1 フレームずつ逆再生）
+  if Canvas.key('r') && !rewind_buf.empty() {
+    sys.load_state_from_string(rewind_buf.pop_back())  # fb も復元されるので描画はこのままでよい
+  } else {
+    sys.run_frame()
+    rewind_buf.push_back(sys.save_state_to_string())
+    if rewind_buf.size() > REWIND_MAX {
+      rewind_buf.pop_front()
+    }
+  }
+
+  draw_screen()
+  if show_patterns {
+    # パターンテーブルを毎フレーム描き直す（CHR-RAM の書き換えも見える）
+    draw_pattern_tables()
+  }
+  pump_audio()
+
+  # 実測 fps 表示（1 秒ごとにタイトルバーを更新。ペーシングの検証用）
+  fps_frames += 1
+  let now = Time.monotonic()
+  if now - fps_last >= 1.0 {
+    Canvas.title("NES  {fps_frames / (now - fps_last):.1f} fps")
+    fps_frames = 0
+    fps_last = now
+  }
+
+  frame_count += 1
+  opts.frames == 0 || frame_count < opts.frames
+}, frames: opts.frames > 0 ? opts.frames : 600)
+
+if opts.shot != nil {
+  FS.write(opts.shot, Canvas.to_png())
+}
+pcm.stop()
+sys.save_sram()

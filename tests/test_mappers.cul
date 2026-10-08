@@ -1,0 +1,164 @@
+# マッパー（docs/13-14）とコントローラ（docs/12）の単体テスト
+
+import cart from '../nes/cartridge.cul'
+import mapper from '../nes/mapper.cul'
+import ctl from '../nes/controller.cul'
+import ppu_mod from '../nes/ppu.cul'
+
+# バンクごとに先頭バイトへバンク番号を書いた合成カートリッジ
+fn make_cart(id, prg_kb, chr_kb) {
+  let c = cart.Cartridge()
+  c.mapper_id = id
+  c.prg_rom = repeat(prg_kb * 1024, 0)
+  for b in 0..prg_kb / 8 {
+    c.prg_rom[b * 0x2000] = b  # 8KB バンク番号
+  }
+  if chr_kb > 0 {
+    c.chr_rom = repeat(chr_kb * 1024, 0)
+    for b in 0..chr_kb {
+      c.chr_rom[b * 0x400] = b  # 1KB バンク番号
+    }
+  } else {
+    c.chr_ram = repeat(0x2000, 0)
+  }
+  c
+}
+
+@test
+fn nrom_mirrors_16k_prg() {
+  let c = make_cart(0, 16, 8)
+  c.prg_rom[0x0123] = 0x42
+  let m = mapper.create(c)
+  assert_eq(m.cpu_read(0x8123), 0x42)
+  assert_eq(m.cpu_read(0xC123), 0x42)
+  m.cpu_write(0x6000, 7)  # SRAM
+  assert_eq(m.cpu_read(0x6000), 7)
+}
+
+@test
+fn uxrom_switches_low_window() {
+  let m = mapper.create(make_cart(2, 128, 0))
+  assert_eq(m.cpu_read(0xC000), 14)  # 最終 16KB バンク = 8KB バンク 14
+  m.cpu_write(0x8000, 3)
+  assert_eq(m.cpu_read(0x8000), 6)  # 16KB バンク 3 = 8KB バンク 6
+  m.ppu_write(0x0010, 0x99)         # CHR RAM
+  assert_eq(m.ppu_read(0x0010), 0x99)
+}
+
+@test
+fn cnrom_switches_chr() {
+  let m = mapper.create(make_cart(3, 32, 32))
+  m.cpu_write(0x8000, 2)
+  assert_eq(m.ppu_read(0x0000), 16)  # 8KB バンク 2 = 1KB バンク 16
+}
+
+# MMC1 は 5 回の書き込みで 1 レジスタ（LSB から）
+fn mmc1_write(m, addr, v) {
+  for i in 0..5 {
+    m.cpu_write(addr, v >> i & 1)
+  }
+}
+
+@test
+fn mmc1_shift_register() {
+  let m = mapper.create(make_cart(1, 128, 0))
+  assert_eq(m.cpu_read(0xC000), 14)  # 電源オン時は上位に最終バンク固定
+  mmc1_write(m, 0xE000, 5)
+  assert_eq(m.cpu_read(0x8000), 10)
+  mmc1_write(m, 0x8000, 0x02)  # 垂直ミラー、32KB モード
+  assert_eq(m.mirroring(), cart.VERTICAL)
+  assert_eq(m.cpu_read(0x8000), 8)  # 32KB モードは偶数バンクから
+  m.cpu_write(0x8000, 0x80)         # bit7 でリセット → PRG モード 3
+  assert_eq(m.cpu_read(0xC000), 14)
+}
+
+@test
+fn mmc3_banks_and_irq() {
+  let m = mapper.create(make_cart(4, 64, 16))
+  m.cpu_write(0x8000, 6)
+  m.cpu_write(0x8001, 2)  # R6 = 2
+  assert_eq(m.cpu_read(0x8000), 2)
+  assert_eq(m.cpu_read(0xC000), 6)  # 最後から 2 番目に固定
+  assert_eq(m.cpu_read(0xE000), 7)  # 最終バンク
+  m.cpu_write(0x8000, 0x46)         # PRG 交換モード
+  assert_eq(m.cpu_read(0x8000), 6)
+  assert_eq(m.cpu_read(0xC000), 2)
+  m.cpu_write(0x8000, 2)
+  m.cpu_write(0x8001, 9)  # R2 = 9 → $1000
+  assert_eq(m.ppu_read(0x1000), 9)
+
+  # IRQ: ラッチ 2 → A12 の立ち上がり 3 回目（リロード + 2 回の減算）で発火
+  m.cpu_write(0xC000, 2)
+  m.cpu_write(0xC001, 0)
+  m.cpu_write(0xE001, 0)
+  # 描画のフェッチ（ppu_read）は A12 を動かさない。水準は PPU が ppu_a12 で知らせる
+  m.ppu_read(0x0000)
+  m.ppu_read(0x1000)
+  m.ppu_read(0x0000)
+  m.ppu_read(0x1000)
+  assert_eq(m.irq_counter, 0)
+  for i in 0..3 {
+    assert_false(m.irq_pending(), "edge {i}")
+    m.ppu_a12(false)
+    m.ppu_a12(true)
+  }
+  assert_true(m.irq_pending())
+  assert_true(
+    m.irq_pending(),
+    '$E000 に書くまで IRQ 線は上がったまま',
+  )
+  m.cpu_write(0xE000, 0)
+  assert_false(m.irq_pending())
+}
+
+# 電源投入時から $E000 は最終バンク（リセットベクタを読む前に $8000 へ書けない）
+@test
+fn mmc3_last_bank_is_fixed_at_power_on() {
+  let m = mapper.create(make_cart(4, 64, 16))
+  assert_eq(m.cpu_read(0xE000), 7)
+  assert_eq(m.cpu_read(0xC000), 6)
+}
+
+# 描画していれば、スプライトが 1 つも無くても走査線ごとに 1 回数える
+# （プリレンダー 1 本 + 可視 240 本 = 241 回。ラッチ 255 のリロードの後に 240 回減る）。
+# BG と スプライトが同じ表を使うと A12 は動かず、数えない。
+@parametrize([
+  (0x08, 15),  # BG $0000 / スプライト $1000
+  (0x10, 15),  # BG $1000 / スプライト $0000
+  (0x28, 15),  # 8x16: 空きスロットがタイル $FF（bit0 = 1）を読む
+  (0x00, 0),   # 両方 $0000
+])
+fn mmc3_counts_every_rendered_scanline(ctrl, want) {
+  let m = mapper.create(make_cart(4, 64, 16))
+  let ppu = ppu_mod.PPU(m)
+  for i in 0..64 {
+    ppu.dma_write(i * 4, 0xFF)  # 全スプライトを画面外へ
+  }
+  ppu.write(0x2000, ctrl)
+  ppu.write(0x2001, 0x18)
+  m.cpu_write(0xC000, 255)
+  m.cpu_write(0xC001, 0)
+  ppu.run(341 * 262)
+  assert_eq(m.irq_counter, want)
+}
+
+@test
+fn unsupported_mapper_throws() {
+  assert_eq(try {
+    mapper.create(make_cart(7, 32, 8))
+  } catch e {
+    e
+  }, 'unsupported mapper 7')
+}
+
+@test
+fn controller_shifts_buttons() {
+  let p = ctl.Controller()
+  p.set_state(ctl.BTN_A | ctl.BTN_START | ctl.BTN_RIGHT)
+  p.write(1)
+  assert_eq(p.read(), 0x41, 'strobe 中は A を返し続ける')
+  p.write(0)  # 立下りでラッチ
+  let bits = iota(8).map(|_| p.read() & 1)
+  assert_eq(bits, [1, 0, 0, 1, 0, 0, 0, 1])
+  assert_eq(p.read() & 1, 1, '8 回読んだ後は 1')
+}

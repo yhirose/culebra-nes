@@ -1,0 +1,533 @@
+# 完成版 PPU（背景 + スプライト + スクロール、走査線精度 + 色強調）。docs/08〜11 参照。
+
+import ppu_bus_mod from './ppu_bus.cul'
+import palette from './palette.cul'
+
+class PPU {
+  cpu = nil
+
+  ctrl: Long = 0
+  mask: Long = 0
+  status: Long = 0
+  oamaddr: Long = 0
+
+  # loopy レジスタ（v/t/x/w。第 11 章）
+  v: Long = 0
+  t: Long = 0
+  fine_x: Long = 0
+  w: Bool = false
+  data_buffer: Long = 0  # PPUDATA の遅延読み出し用
+
+  # タイミング（プリレンダー scanline から開始）
+  scanline: Long = 261
+  dot: Long = 0
+  odd_frame: Bool = false
+
+  # フェッチ中の一時バイトと背景シフトレジスタ
+  nt_byte: Long = 0
+  at_byte: Long = 0
+  bg_lo: Long = 0
+  bg_hi: Long = 0
+  sr_pat_lo: Long = 0
+  sr_pat_hi: Long = 0
+  sr_at_lo: Long = 0
+  sr_at_hi: Long = 0
+
+  sec_count: Long = 0
+  frame_done: Bool = false
+
+  new(mapper) {
+    self.ppu_bus = ppu_bus_mod.PPUBus(mapper)  # PPU 専用バス（CHR/VRAM/パレット）
+    # OAM（スプライト属性 256B）。CHR/VRAM/パレットは PPUBus が持つ
+    self.oam = repeat(256, 0)
+    # この走査線に出すスプライト（secondary OAM、最大 8 個）
+    self.sec_oam = repeat(32, 0)
+    self.sec_is_zero = repeat(8, false)
+    # 出力。1 ピクセル = 色番号 (0-63) | 強調ビット << 6（palette.ARGB_TABLE で ARGB に引ける）
+    self.fb = repeat(256 * 240, 0)
+  }
+
+  attach_cpu(c) {
+    self.cpu = c
+  }
+
+  # ===== CPU 側から呼ばれる（addr は $2000-$3FFF）=====
+  read(addr) {
+    let r = 0x2000 + (addr & 7)
+    if r == 0x2002 {
+      # PPUSTATUS
+      let v = self.status
+      self.status &= 0x7F  # VBlank クリア
+      self.w = false       # w フラグもクリア
+      return v
+    }
+    if r == 0x2004 {
+      # OAMDATA
+      return self.oam[self.oamaddr]
+    }
+    if r == 0x2007 {
+      # PPUDATA
+      mut v = 0
+      if self.v < 0x3F00 {
+        v = self.data_buffer  # 遅延読み出し
+        self.data_buffer = self.ppu_bus.read(self.v)
+      } else {
+        v = self.ppu_bus.read(self.v)                          # パレットだけ即時
+        self.data_buffer = self.ppu_bus.read(self.v - 0x1000)  # 裏の NT をバッファへ
+      }
+      self.v = self.v + (self.ctrl & 0x04 != 0 ? 32 : 1) & 0xFFFF
+      return v
+    }
+    0
+  }
+
+  write(addr, value) {
+    match addr & 7 {
+      0 => {
+        # PPUCTRL
+        self.ctrl = value
+        self.t = self.t & 0xF3FF | (value & 3) << 10  # NN（ネームテーブル選択）も t へ
+      },
+      1 => self.mask = value,     # PPUMASK
+      3 => self.oamaddr = value,  # OAMADDR
+      4 => {
+        # OAMDATA
+        self.oam[self.oamaddr] = value
+        self.oamaddr = self.oamaddr + 1 & 0xFF
+      },
+      5 => {
+        # PPUSCROLL
+        if !self.w {
+          self.t = self.t & 0xFFE0 | value >> 3  # 上位 5bit → coarse X
+          self.fine_x = value & 7                # 下位 3bit → fine X
+          self.w = true
+        } else {
+          # 下位 3bit → fine Y（bit14-12）、上位 5bit → coarse Y（bit9-5）
+          self.t = self.t & 0x8C1F | (value & 7) << 12 | (value & 0xF8) << 2
+          self.w = false
+        }
+      },
+      6 => {
+        # PPUADDR
+        if !self.w {
+          self.t = self.t & 0x00FF | (value & 0x3F) << 8  # 上位バイト（bit14 は 0）
+          self.w = true
+        } else {
+          self.t = self.t & 0xFF00 | value                   # 下位バイト
+          self.v = self.t                                    # 2 回目で初めて「現在地」が動く
+          self.ppu_bus.mapper.ppu_a12(self.v & 0x1000 != 0)  # アドレスバスに出るので A12 も動く
+          self.w = false
+        }
+      },
+      7 => {
+        # PPUDATA
+        self.ppu_bus.write(self.v, value)
+        self.v = self.v + (self.ctrl & 0x04 != 0 ? 32 : 1) & 0xFFFF
+      },
+      _ => nil,
+    }
+  }
+
+  dma_write(off, v) {
+    self.oam[off] = v
+  }
+
+  # フレームが完成したら true (1 回だけ)
+  frame_ready() {
+    if self.frame_done {
+      self.frame_done = false
+      return true
+    }
+    false
+  }
+
+  # フレームバッファを ARGB（0xAARRGGBB）の配列で返す
+  framebuffer() {
+    let table = palette.ARGB_TABLE
+    self.fb.map(|i| table[i])
+  }
+
+  # ---- スプライト評価（次走査線ぶんを secondary OAM へ集める）-----------------
+  # 次の走査線に出るスプライトを OAM の 64 エントリから最大 8 個選び、secondary OAM に集める。
+  # dot 257 で「1 走査線先読み」して呼ぶ。OAM は並び順が保証されないため 64 個を総当たりする。
+  evaluate_sprites(scanline) {
+    # プリレンダ(261)の次は走査線 0、それ以外は今の走査線 +1。これが「次に描く行」。
+    let target = scanline == 261 ? 0 : scanline + 1
+    let h = self.ctrl & 0x20 != 0 ? 16 : 8  # スプライト高さ。PPUCTRL bit5=1 で 8x16、0 で 8x8
+    let oam = self.oam
+    let sec = self.sec_oam
+    mut count = 0  # この走査線に出すスプライトの数（0〜8）
+    for i in 0..64 {
+      # 全 64 エントリを順に調べる
+      let y = oam[i * 4]  # エントリ i の Y 座標（1 エントリ = 4 バイト）
+      # スプライトは OAM の Y 値より 1 行下から表示される。diff が 0〜h-1 ならこの行にかかる。
+      let diff = target - y - 1
+      if diff >= 0 && diff < h {
+        if count < 8 {
+          # この行にかかるので 4 バイトまるごと secondary OAM へコピー
+          sec[count * 4] = oam[i * 4]
+          sec[count * 4 + 1] = oam[i * 4 + 1]
+          sec[count * 4 + 2] = oam[i * 4 + 2]
+          sec[count * 4 + 3] = oam[i * 4 + 3]
+          self.sec_is_zero[count] = i == 0  # エントリ 0 か？ sprite 0 hit 判定で使う
+          count += 1
+        } else {
+          # 9 個目＝「1 走査線 8 個」の上限超過。overflow を立てて以降は捨てる。
+          self.status |= 0x20  # sprite overflow
+          break
+        }
+      }
+    }
+    self.sec_count = count
+  }
+
+  # PPU を n ドット進める心臓部。1 ドットごとに (scanline, dot) の位置に応じて
+  # 背景フェッチ・v レジスタ更新・スプライト評価・ピクセル出力・VBlank を使い分ける。
+  #
+  # C++ 版の Ppu::step() を n 回呼ぶのと同じ結果になる。Culebra ではフィールド
+  # アクセスとメソッド呼び出しが 1 回数 ns かかり、1 フレーム 89,342 ドットでは
+  # それが支配的になるため、ドットごとに変わる状態をローカル変数に持って
+  # ループし、最後にフィールドへ書き戻す。ctrl / mask / t / fine_x と
+  # マッパーのミラーリングは CPU の書き込みでしか変わらないので、呼び出しの
+  # 間は定数として扱える。C++ 版で関数に分かれていた処理（inc_x / inc_y /
+  # copy_x / copy_y / reload_shifters / shift_bg / render_pixel）は、見出し
+  # コメントを残してループ内に展開してある。
+  run(n) {
+    let ctrl = self.ctrl
+    let mask = self.mask
+    let t = self.t
+    let fine_x = self.fine_x
+    let rendering = mask & 0x18 != 0  # 背景・スプライトのどちらかが有効か
+    let bg_pt_base = ctrl & 0x10 != 0 ? 0x1000 : 0x0000
+    let spr_tall = ctrl & 0x20 != 0  # 8x16 スプライト
+    let spr_h = spr_tall ? 16 : 8
+    let spr_pt = ctrl & 0x08 != 0 ? 0x1000 : 0x0000  # 8x8 スプライトのパターンテーブル
+    # 背景: PPUMASK bit3=表示 ON、bit1=左端 8px も表示
+    let show_bg = mask & 0x08 != 0
+    let bg_left = mask & 0x02 != 0
+    # スプライト: PPUMASK bit4=表示 ON、bit2=左端 8px も表示
+    let show_spr = mask & 0x10 != 0
+    let spr_left = mask & 0x04 != 0
+    let both_on = mask & 0x18 == 0x18
+    let emph = (mask >> 5) << 6    # 強調ビット (PPUMASK bit5-7) は色番号と一緒に保存する
+    let bg_bit = 0x8000 >> fine_x  # fine X でシフトレジスタの「今のピクセル」を選ぶ
+
+    let bus = self.ppu_bus
+    let mapper = bus.mapper
+    let vram = bus.vram
+    let pal = bus.pal
+    let fb = self.fb
+    let sec = self.sec_oam
+    let sec_is_zero = self.sec_is_zero
+
+    # ネームテーブル 4 枚それぞれの VRAM 内オフセット（PPUBus.mirror_nt と同じ変換）
+    let nt_base = bus.nt_bases()
+
+    mut scanline = self.scanline
+    mut dot = self.dot
+    mut v = self.v
+    mut nt_byte = self.nt_byte
+    mut at_byte = self.at_byte
+    mut bg_lo = self.bg_lo
+    mut bg_hi = self.bg_hi
+    mut sr_pat_lo = self.sr_pat_lo
+    mut sr_pat_hi = self.sr_pat_hi
+    mut sr_at_lo = self.sr_at_lo
+    mut sr_at_hi = self.sr_at_hi
+    mut sec_count = self.sec_count
+
+    mut left = n
+    while left > 0 {
+      left -= 1
+      let visible = scanline < 240     # 画面に映る走査線(0-239)か
+      let prerender = scanline == 261  # 次フレーム準備の走査線か
+
+      # 描画 ON かつ描画対象の走査線のときだけ、背景タイルのフェッチと v レジスタの更新を行う
+      if rendering && (visible || prerender) {
+        # 背景フェッチ：可視部の dot 2-257 と、次ライン先読みの dot 321-337 で動く。
+        # 8 ドットかけて 1 タイル分を NT→AT→下位→上位の順に読む（(dot-1)&7 が周期内の位置）。
+        if dot >= 2 && dot <= 257 || dot >= 321 && dot <= 337 {
+          # shift_bg: シフトレジスタを 1 ビット進める（毎ドット）
+          sr_pat_lo = sr_pat_lo << 1 & 0xFFFF
+          sr_pat_hi = sr_pat_hi << 1 & 0xFFFF
+          sr_at_lo = sr_at_lo << 1 & 0xFFFF
+          sr_at_hi = sr_at_hi << 1 & 0xFFFF
+          let phase = dot - 1 & 7
+          if phase == 0 {
+            # 8 ドットの区切り。読み終えた 1 タイル分をシフトレジスタへ装填し（reload_shifters）、
+            # 次タイルの絵の番号(ネームテーブル値)を v の下位 12bit のアドレスから読む。
+            sr_pat_lo = sr_pat_lo & 0xFF00 | bg_lo
+            sr_pat_hi = sr_pat_hi & 0xFF00 | bg_hi
+            sr_at_lo = sr_at_lo & 0xFF00 | (at_byte & 1 != 0 ? 0xFF : 0x00)
+            sr_at_hi = sr_at_hi & 0xFF00 | (at_byte & 2 != 0 ? 0xFF : 0x00)
+            nt_byte = vram[nt_base[v >> 10 & 3] + (v & 0x3FF) & 0x07FF]
+          } else if phase == 2 {
+            # 属性バイトを読み、このタイルが使うパレット番号(0-3)を取り出す。
+            # a=属性テーブルのアドレス、shift=32x32px 内の 4 ブロックのどれを使うか。
+            let a = 0x03C0 | v >> 4 & 0x38 | v >> 2 & 0x07
+            let b = vram[nt_base[v >> 10 & 3] + a & 0x07FF]
+            let shift = v >> 4 & 4 | v & 2
+            at_byte = b >> shift & 3
+          } else if phase == 4 {
+            # パターンテーブルから下位ビットプレーンを読む。
+            # nt_byte*16=タイル先頭、(v>>12)&7=fine Y(タイル内の行)。
+            bg_lo = mapper.ppu_read(bg_pt_base + nt_byte * 16 + (v >> 12 & 7))
+          } else if phase == 6 {
+            # 上位ビットプレーン（下位の 8 バイト先）を読む。
+            bg_hi = mapper.ppu_read(bg_pt_base +
+              nt_byte * 16 +
+              (v >> 12 & 7) +
+              8)
+          } else if phase == 7 {
+            # inc_x: 1 タイル読み終えたので v の列(coarse X)を次へ進める
+            if v & 0x001F == 31 {
+              v = v & 0xFFE0 ^ 0x0400
+            } else {
+              v += 1
+            }
+          }
+        }
+        if dot == 256 {
+          # inc_y: 走査線の末尾で v の縦位置(fine Y/coarse Y)を 1 段下げる
+          if v & 0x7000 != 0x7000 {
+            v = v + 0x1000 & 0xFFFF
+          } else {
+            v &= 0x8FFF
+            mut y = (v & 0x03E0) >> 5
+            if y == 29 {
+              y = 0
+              v ^= 0x0800
+            } else if y == 31 {
+              y = 0
+            } else {
+              y += 1
+            }
+            v = v & 0xFC1F | y << 5
+          }
+        } else if dot == 257 {
+          # 行頭の準備：装填し直し（reload_shifters）、横位置を t から復元（copy_x。次の行も同じ左端から描く）
+          sr_pat_lo = sr_pat_lo & 0xFF00 | bg_lo
+          sr_pat_hi = sr_pat_hi & 0xFF00 | bg_hi
+          sr_at_lo = sr_at_lo & 0xFF00 | (at_byte & 1 != 0 ? 0xFF : 0x00)
+          sr_at_hi = sr_at_hi & 0xFF00 | (at_byte & 2 != 0 ? 0xFF : 0x00)
+          v = v & 0xFBE0 | t & 0x041F
+          # dot 257 で「次の走査線」に出るスプライトを先読みして集める（11.5）
+          self.evaluate_sprites(scanline)
+          sec_count = self.sec_count
+          # ここからスプライトのパターンのフェッチ区間（dot 257-320）。MMC3 はこのときの A12 の
+          # 立ち上がりを数える。空きスロットもタイル $FF を読むので、スプライトが無くても A12 は動く
+          mut spr_a12 = spr_pt != 0
+          if spr_tall {
+            spr_a12 = sec_count < 8  # 8x16 は表がタイル番号の bit0 で決まり、$FF の bit0 は 1
+            for i in 0..sec_count {
+              if sec[i * 4 + 1] & 1 != 0 {
+                spr_a12 = true
+              }
+            }
+          }
+          mapper.ppu_a12(spr_a12)
+        } else if prerender && dot >= 280 && dot <= 304 {
+          # copy_y: フレーム頭のここでだけ、縦位置を t から復元（一番上の行へ戻す）
+          v = v & 0x841F | t & 0x7BE0
+        } else if dot == 321 {
+          mapper.ppu_a12(bg_pt_base != 0)  # 次ラインの BG フェッチ区間に戻る
+        }
+      }
+
+      # 可視範囲(走査線 0-239 / dot 1-256)では、この 1 ピクセルを合成して出力する（11.6）
+      if visible && dot >= 1 && dot <= 256 {
+        # ---- render_pixel: 1 ピクセルを合成して framebuffer に書く ----
+        let x = dot - 1  # 0..255
+
+        # 背景ピクセル：背景表示 ON かつ「左端 8px クリッピング」に引っかからない時だけ求める。
+        mut bg_pix = 0  # パターンの番号(0-3, 0は透明)
+        mut bg_pal = 0  # パレット番号(0-3)
+        if show_bg && (bg_left || x >= 8) {
+          # 2 プレーンから 2bit を組み立てる
+          bg_pix = (sr_pat_lo & bg_bit != 0 ? 1 : 0) |
+            (sr_pat_hi & bg_bit != 0 ? 2 : 0)
+          # 属性でパレット(0〜3)を選択
+          bg_pal = (sr_at_lo & bg_bit != 0 ? 1 : 0) |
+            (sr_at_hi & bg_bit != 0 ? 2 : 0)
+        }
+
+        # スプライトピクセル：secondary OAM を前から見て、最初に「不透明」だったものを採用する
+        # （前方のエントリほど優先）。スプライト表示 ON かつ左端クリッピング外の時だけ。
+        mut spr_pix = 0
+        mut spr_pal = 0
+        mut spr_behind = false   # 背景の裏に隠れる
+        mut spr_is_zero = false  # エントリ 0
+        if show_spr && (spr_left || x >= 8) {
+          mut i = -1
+          while i + 1 < sec_count {
+            i += 1
+            let dx = x - sec[i * 4 + 3]  # このスプライト内での横位置(0-7)。sec[+3] は X 座標
+            if dx < 0 || dx >= 8 {
+              continue  # 今の x はこのスプライトの横幅の外 → 次へ
+            }
+            let row = scanline - sec[i * 4] - 1  # スプライト内の縦位置。OAM Y+1 から表示
+            if row < 0 || row >= spr_h {
+              continue  # 縦方向に外れている → 次へ
+            }
+            let tile = sec[i * 4 + 1]                  # タイル番号
+            let attr = sec[i * 4 + 2]                  # 属性（パレット・優先度・反転）
+            let flip_h = attr & 0x40 != 0              # 属性 bit6: 左右反転
+            let flip_v = attr & 0x80 != 0              # 属性 bit7: 上下反転
+            let trow = flip_v ? spr_h - 1 - row : row  # 上下反転なら行を裏返す
+
+            mut tile_base = 0
+            mut ty = trow
+            if spr_tall {
+              # 8x16: タイル番号の bit0 がパターンテーブル、上下 2 タイルを縦に並べる
+              let base_id = tile & 0xFE
+              let pt = tile & 1 != 0 ? 0x1000 : 0x0000
+              if trow < 8 {
+                tile_base = pt + base_id * 16
+              } else {
+                tile_base = pt + (base_id + 1) * 16
+                ty = trow - 8
+              }
+            } else {
+              # 8x8
+              tile_base = spr_pt + tile * 16
+            }
+            let lo = mapper.ppu_read(tile_base + ty)
+            let hi = mapper.ppu_read(tile_base + ty + 8)
+            let bit = flip_h ? dx : 7 - dx
+            let c = lo >> bit & 1 | (hi >> bit & 1) << 1
+            if c == 0 {
+              continue  # 透明
+            }
+            spr_pix = c
+            spr_pal = attr & 0x03
+            spr_behind = attr & 0x20 != 0
+            spr_is_zero = sec_is_zero[i]
+            break  # 前にあるものを採用
+          }
+        }
+
+        # 背景とスプライトの合成（2×2 分岐）。pix==0 は「透明」を意味する。
+        mut color_idx = 0
+        if bg_pix == 0 && spr_pix == 0 {
+          color_idx = pal[0]  # 両方透明 → 共通背景色
+        } else if bg_pix == 0 {
+          color_idx = pal[0x10 + spr_pal * 4 + spr_pix]  # 背景だけ透明 → スプライト
+        } else if spr_pix == 0 {
+          color_idx = pal[bg_pal * 4 + bg_pix]  # スプライトだけ透明 → 背景
+        } else {
+          # 両方不透明：ここでだけ sprite 0 hit を判定する。エントリ 0 かつ x!=255、
+          # かつ背景・スプライト両方が表示 ON(mask bit3,4) の時に status の bit6 を立てる。
+          if spr_is_zero && x != 255 && both_on {
+            self.status |= 0x40
+          }
+          # 勝者は優先度ビット次第：behind なら背景が前、そうでなければスプライトが前。
+          color_idx = spr_behind
+            ? pal[bg_pal * 4 + bg_pix]
+            : pal[0x10 + spr_pal * 4 + spr_pix]
+        }
+        fb[scanline * 256 + x] = color_idx & 0x3F | emph
+      }
+
+      if dot == 1 {
+        if scanline == 241 {
+          # VBlank 開始：scanline 241 の dot 1 でフラグを立て、許可されていれば NMI を撃つ。
+          # ここで 1 フレーム完成とみなす（frame_done）。
+          self.status |= 0x80
+          if ctrl & 0x80 != 0 && self.cpu != nil {
+            self.cpu.trigger_nmi()
+          }
+          self.frame_done = true
+        } else if scanline == 261 {
+          # プリレンダの先頭で、前フレームに立った VBlank / sprite 0 hit / overflow を掃除する
+          self.status &= 0x1F
+        }
+      }
+
+      # advance_dot: (scanline, dot) を次の 1 ドットへ進める（8.10）
+      dot += 1
+      if dot > 340 {
+        dot = 0
+        scanline += 1
+        if scanline > 261 {
+          scanline = 0
+          self.odd_frame = !self.odd_frame
+        }
+      }
+    }
+
+    self.scanline = scanline
+    self.dot = dot
+    self.v = v
+    self.nt_byte = nt_byte
+    self.at_byte = at_byte
+    self.bg_lo = bg_lo
+    self.bg_hi = bg_hi
+    self.sr_pat_lo = sr_pat_lo
+    self.sr_pat_hi = sr_pat_hi
+    self.sr_at_lo = sr_at_lo
+    self.sr_at_hi = sr_at_hi
+  }
+
+  # ===== セーブステート（第 19 章）=====
+  # メンバを宣言順に機械的に流す。CHR/VRAM/パレットは PPUBus が持つので委譲する。
+  serialize(w) {
+    self.ppu_bus.serialize(w)
+    w.u8(self.ctrl)
+    w.u8(self.mask)
+    w.u8(self.status)
+    w.u8(self.oamaddr)
+    w.u16(self.v)
+    w.u16(self.t)
+    w.u8(self.fine_x)
+    w.bool(self.w)
+    w.u8(self.data_buffer)
+    w.i64(self.scanline)
+    w.i64(self.dot)
+    w.bool(self.odd_frame)
+    w.bytes(self.oam)
+    w.u8(self.nt_byte)
+    w.u8(self.at_byte)
+    w.u8(self.bg_lo)
+    w.u8(self.bg_hi)
+    w.u16(self.sr_pat_lo)
+    w.u16(self.sr_pat_hi)
+    w.u16(self.sr_at_lo)
+    w.u16(self.sr_at_hi)
+    w.bytes(self.sec_oam)
+    w.bools(self.sec_is_zero)
+    w.i64(self.sec_count)
+    w.u16s(self.fb)
+    w.bool(self.frame_done)
+  }
+  deserialize(r) {
+    self.ppu_bus.deserialize(r)
+    self.ctrl = r.u8()
+    self.mask = r.u8()
+    self.status = r.u8()
+    self.oamaddr = r.u8()
+    self.v = r.u16()
+    self.t = r.u16()
+    self.fine_x = r.u8()
+    self.w = r.bool()
+    self.data_buffer = r.u8()
+    self.scanline = r.i64()
+    self.dot = r.i64()
+    self.odd_frame = r.bool()
+    r.bytes_into(self.oam)
+    self.nt_byte = r.u8()
+    self.at_byte = r.u8()
+    self.bg_lo = r.u8()
+    self.bg_hi = r.u8()
+    self.sr_pat_lo = r.u16()
+    self.sr_pat_hi = r.u16()
+    self.sr_at_lo = r.u16()
+    self.sr_at_hi = r.u16()
+    r.bytes_into(self.sec_oam)
+    r.bools_into(self.sec_is_zero)
+    self.sec_count = r.i64()
+    r.u16s_into(self.fb)
+    self.frame_done = r.bool()
+  }
+}
+
+export {PPU}

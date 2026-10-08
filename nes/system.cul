@@ -1,0 +1,179 @@
+# NES 本体：カートリッジ・マッパー・CPU・PPU・APU・コントローラを配線する。
+
+import cart_mod from './cartridge.cul'
+import mapper_mod from './mapper.cul'
+import bus_mod from './bus.cul'
+import cpu_mod from './cpu.cul'
+import ppu_mod from './ppu.cul'
+import apu_mod from './apu.cul'
+import controller from './controller.cul'
+import ser from './serialize.cul'
+
+# 画面の寸法（256x240 は NES のハード仕様）
+let WIDTH = 256
+let HEIGHT = 240
+
+# セーブステートの識別子
+let MAGIC = 0x53454E4D  # 'MNES'
+let VERSION = 1
+
+class System {
+  new(.rom_path) {
+    self.cart = cart_mod.load_ines(rom_path)
+    self.mapper = mapper_mod.create(self.cart)
+    self.pad1 = controller.Controller()
+    self.pad2 = controller.Controller()
+    self.bus = bus_mod.Bus(self.mapper)
+    self.ppu = ppu_mod.PPU(self.mapper)
+    self.apu = apu_mod.APU(self.bus)
+    self.cpu = cpu_mod.CPU(self.bus)
+
+    self.bus.attach_ppu(self.ppu)
+    self.bus.attach_apu(self.apu)
+    self.bus.attach_cpu(self.cpu)
+    self.bus.attach_pads(self.pad1, self.pad2)
+    self.ppu.attach_cpu(self.cpu)
+
+    self.cpu.reset()
+    if self.cart.has_battery {
+      self.load_sram()
+    }
+  }
+
+  reset() {
+    self.cpu.reset()
+  }
+
+  # 1 フレーム分（VBlank まで）進める
+  run_frame() {
+    let cpu = self.cpu
+    let ppu = self.ppu
+    let apu = self.apu
+    let mapper = self.mapper
+    while true {
+      let c = cpu.step()
+      ppu.run(c * 3)  # PPU は CPU の 3 倍速
+      apu.run(c)
+      if apu.irq_pending() {
+        cpu.trigger_irq()
+      }
+      if mapper.irq_pending() {
+        cpu.trigger_irq()  # IRQ 線は上がったまま。ゲームが $E000 に書いて応答するまで下ろさない
+      }
+      if ppu.frame_ready() {
+        break
+      }
+    }
+  }
+
+  set_pad1(btns) {
+    self.pad1.set_state(btns)
+  }
+  set_pad2(btns) {
+    self.pad2.set_state(btns)
+  }
+
+  # PPU のフレームバッファ（1 ピクセル = 色番号 | 強調ビット << 6）
+  frame_indices() {
+    self.ppu.fb
+  }
+  # フレームバッファを ARGB で返す
+  framebuffer() {
+    self.ppu.framebuffer()
+  }
+  take_audio() {
+    self.apu.take_samples()
+  }
+
+  save_sram() {
+    if !self.cart.has_battery || self.cart.sram.empty() {
+      return
+    }
+    FS.write(self.rom_path + '.sav', String.from_bytes(self.cart.sram))
+  }
+  load_sram() {
+    let path = self.rom_path + '.sav'
+    if !self.cart.has_battery || self.cart.sram.empty() || !FS.exists(path) {
+      return
+    }
+    let data = FS.read(path).bytes().collect()
+    let sram = self.cart.sram
+    for i in 0..Math.min(data.size(), sram.size()) {
+      sram[i] = data[i]
+    }
+  }
+
+  # セーブステート（第 19 章）。マシン全体の状態を先頭から順に流す。
+  # 書く順と読む順を完全に対称に保つのが唯一のルール。
+  save_state(path) {
+    FS.write(path, self.save_state_to_string())
+  }
+  load_state(path) {
+    if !FS.exists(path) {
+      return  # まだセーブが無い（F5 の前に F8）などは黙って無視
+    }
+    self.load_state_from_string(FS.read(path))
+  }
+  # 文字列（バイト列）版。巻き戻しもこれを使う
+  save_state_to_string() {
+    let w = ser.StateWriter()
+    w.u32(MAGIC)
+    w.u32(VERSION)
+    self.cpu.serialize(w)
+    self.ppu.serialize(w)
+    self.apu.serialize(w)
+    self.pad1.serialize(w)
+    self.pad2.serialize(w)
+    w.bytes(self.bus.ram)  # ワーク RAM 2KB
+    self.mapper.serialize(w)
+    # SRAM と CHR-RAM はマッパーの種類によらずここでまとめて流す
+    w.bytes(self.cart.sram)
+    w.bytes(self.cart.chr_ram)
+    w.to_string()
+  }
+  load_state_from_string(s) {
+    let r = ser.StateReader(s)
+    let magic = r.u32()
+    let version = r.u32()
+    if magic != MAGIC || version != VERSION {
+      IO.eprintln('load_state: 未知の形式です')
+      return
+    }
+    self.cpu.deserialize(r)
+    self.ppu.deserialize(r)
+    self.apu.deserialize(r)
+    self.pad1.deserialize(r)
+    self.pad2.deserialize(r)
+    r.bytes_into(self.bus.ram)
+    self.mapper.deserialize(r)
+    r.bytes_into(self.cart.sram)
+    r.bytes_into(self.cart.chr_ram)
+  }
+
+  # デバッグ用（第 19 章）: パターンテーブル $0000-$1FFF の 512 タイルを
+  # 2bpp で描く。上半分が $0000（テーブル 0）、下半分が $1000。
+  # 戻り値は 128x256 の Array で、各要素は 0-3 の濃さ（呼び出し側で色を当てる）。
+  debug_pattern_table() {
+    let out = repeat(128 * 256, 0)
+    let m = self.mapper
+    for table in 0..2 {
+      for tile in 0..256 {
+        let tx = tile % 16
+        let ty = tile / 16
+        for y in 0..8 {
+          let addr = table * 0x1000 + tile * 16 + y
+          let lo = m.ppu_read(addr)
+          let hi = m.ppu_read(addr + 8)
+          let row = (table * 128 + ty * 8 + y) * 128 + tx * 8
+          for x in 0..8 {
+            let bit = 7 - x
+            out[row + x] = lo >> bit & 1 | (hi >> bit & 1) << 1
+          }
+        }
+      }
+    }
+    out
+  }
+}
+
+export {System, WIDTH, HEIGHT}

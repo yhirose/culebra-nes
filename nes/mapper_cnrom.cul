@@ -1,0 +1,45 @@
+# Mapper 3 (CNROM)。docs/14 参照。
+
+class CNROM {
+  chr_bank: Long = 0  # $0000-$1FFF に映す CHR 8KB バンク
+  new(.c) {
+    # PRG は NROM と同じ固定マップ（16KB カートはミラー）
+    self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
+  }
+
+  cpu_read(a) {
+    if a >= 0x8000 {
+      return self.c.prg_rom[a - 0x8000 & self.prg_mask]  # PRG はバンク切替なし
+    }
+    0
+  }
+  cpu_write(a, v) {
+    if a >= 0x8000 {
+      self.chr_bank = v & 3  # 下位 2bit が CHR バンク番号
+    }
+  }
+  # CHR 8KB 窓を丸ごと chr_bank に差し替える
+  ppu_read(a) {
+    self.c.chr_rom[self.chr_bank * 0x2000 + (a & 0x1FFF)]
+  }
+  ppu_write(a, v) {}  # CHR ROM 固定なので書き込みは無視
+  mirroring() {
+    self.c.mirroring  # ヘッダの固定値のまま
+  }
+
+  irq_pending() {
+    false
+  }
+  clear_irq() {}
+  ppu_a12(level) {}  # A12 を使わないマッパーは何もしない
+
+  # セーブステート（第 19 章）: 可変状態は CHR バンク番号 1 つだけ
+  serialize(w) {
+    w.u8(self.chr_bank)
+  }
+  deserialize(r) {
+    self.chr_bank = r.u8()
+  }
+}
+
+export {CNROM}

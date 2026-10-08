@@ -1,0 +1,96 @@
+# APU: 高速版 run(n) が step_cpu_cycle() の n 回呼び出しと同じ状態遷移・同じ音になること
+
+import roms from './roms.cul'
+import system from '../nes/system.cul'
+import ser from '../nes/serialize.cul'
+
+fn apu_state(sys) {
+  let w = ser.StateWriter()
+  sys.apu.serialize(w)
+  w.to_string()
+}
+
+# spritecans は BGM を鳴らし続けるので、4 チャンネルと DMC 以外のほぼ全経路を通る。
+# capture_samples の有無で状態遷移（音長・エンベロープ・タイマ…）が変わらない
+# ことを確認する。run() は capture_samples に関わらず同じチャンク処理を通るので、
+# ここは主に「音を作る余計な計算が他の状態に影響しない」ことの回帰確認。
+@test
+fn fast_path_matches_cycle_path() {
+  let fast = system.System(roms.rom('spritecans.nes'))
+  let slow = system.System(roms.rom('spritecans.nes'))
+  slow.apu.capture_samples = true
+  for f in 0..20 {
+    fast.run_frame()
+    slow.run_frame()
+    assert_eq(apu_state(fast), apu_state(slow), "frame {f}")
+  }
+}
+
+# run(n) の表引きミキサ（PULSE_TABLE/TND_TABLE）が、毎サイクル mix_sample() を
+# 呼ぶ経路（step_cpu_cycle()。旧 run() の capture_samples=true はこちらだった）
+# と同じサンプル値を作ること。値は同じ式を前計算しただけなので、丸め誤差なく
+# 一致するはず。
+@test
+fn table_mixer_matches_mix_sample() {
+  let table_apu = system.System(roms.rom('spritecans.nes'))
+  let exact_apu = system.System(roms.rom('spritecans.nes'))
+  table_apu.apu.capture_samples = true
+  exact_apu.apu.capture_samples = true
+  for f in 0..10 {
+    table_apu.run_frame()  # apu.run(n) の表引きパスを通る
+    let cpu = exact_apu.cpu
+    let ppu = exact_apu.ppu
+    let apu = exact_apu.apu
+    let mapper = exact_apu.mapper
+    while true {
+      let c = cpu.step()
+      ppu.run(c * 3)
+      for _ in 0..c {
+        apu.step_cpu_cycle()  # 1 サイクルずつ mix_sample() を呼ぶ経路
+      }
+      if apu.irq_pending() {
+        cpu.trigger_irq()
+      }
+      if mapper.irq_pending() {
+        cpu.trigger_irq()
+        mapper.clear_irq()
+      }
+      if ppu.frame_ready() {
+        break
+      }
+    }
+    let got = table_apu.take_audio()
+    let want = exact_apu.take_audio()
+    assert_eq(got.size(), want.size(), "frame {f} sample count")
+    for i in 0..got.size() {
+      assert_close(got[i], want[i], 1e-12, "frame {f} sample {i}")
+    }
+  }
+}
+
+@test
+fn length_counter_and_status() {
+  let sys = system.System(roms.rom('nestest.nes'))
+  let apu = sys.apu
+  apu.write_status(0x01)   # pulse1 を有効化
+  apu.write(0x4000, 0x30)  # halt なし・固定音量
+  apu.write(0x4002, 0xFD)
+  apu.write(0x4003, 0x08)  # 音長インデックス 1 → 254
+  assert_eq(apu.pulse1.length, 254)
+  assert_eq(apu.read_status() & 0x01, 0x01)
+  apu.write_status(0x00)  # 無効化で音長は 0 に
+  assert_eq(apu.read_status() & 0x01, 0)
+}
+
+@test
+fn frame_irq_in_4step_mode() {
+  let sys = system.System(roms.rom('nestest.nes'))
+  let apu = sys.apu
+  apu.write_frame_counter(0x00)  # 4-step、IRQ 許可
+  apu.run(29828)
+  assert_false(apu.irq_pending())
+  apu.run(1)
+  assert_true(apu.irq_pending())
+  assert_eq(apu.read_status() & 0x40, 0x40)
+  assert_false(apu.irq_pending(), 'reading $4015 clears the frame IRQ')
+}

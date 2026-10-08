@@ -1,0 +1,97 @@
+# CPU 側のシステムバス（$0000-$FFFF）。docs/03 参照。
+
+class Bus {
+  cpu = nil
+  ppu = nil
+  apu = nil
+  pad1 = nil
+  pad2 = nil
+  new(.mapper) {
+    self.ram = repeat(2048, 0)
+  }
+
+  attach_cpu(c) {
+    self.cpu = c
+  }
+  attach_ppu(p) {
+    self.ppu = p
+  }
+  attach_apu(a) {
+    self.apu = a
+  }
+  attach_pads(p1, p2) {
+    self.pad1 = p1
+    self.pad2 = p2
+  }
+
+  read(a) {
+    if a < 0x2000 {
+      return self.ram[a & 0x07FF]
+    }
+    if a < 0x4000 {
+      return self.ppu.read(a)
+    }
+    if a == 0x4015 && self.apu != nil {
+      return self.apu.read_status()
+    }
+    if a == 0x4016 {
+      return self.pad1 != nil ? self.pad1.read() : 0
+    }
+    if a == 0x4017 {
+      return self.pad2 != nil ? self.pad2.read() : 0
+    }
+    if a >= 0x4020 {
+      return self.mapper.cpu_read(a)
+    }
+    0  # APU レジスタの未実装部分
+  }
+
+  write(a, v) {
+    if a < 0x2000 {
+      self.ram[a & 0x07FF] = v
+      return
+    }
+    if a < 0x4000 {
+      self.ppu.write(a, v)
+      return
+    }
+    if a <= 0x4013 && self.apu != nil {
+      self.apu.write(a, v)
+      return
+    }
+    if a == 0x4014 {
+      # OAM DMA
+      let base = v << 8
+      let ppu = self.ppu
+      for i in 0..256 {
+        ppu.dma_write(i + ppu.oamaddr & 0xFF, self.read(base + i))
+      }
+      self.cpu.add_stall(513)  # CPU を 513-514 サイクル止める
+      return
+    }
+    if a == 0x4015 && self.apu != nil {
+      self.apu.write_status(v)
+      return
+    }
+    if a == 0x4016 {
+      if self.pad1 != nil {
+        self.pad1.write(v)
+      }
+      if self.pad2 != nil {
+        self.pad2.write(v)
+      }
+      return
+    }
+    if a == 0x4017 {
+      if self.apu != nil {
+        self.apu.write_frame_counter(v)
+      }
+      return
+    }
+    if a >= 0x4020 {
+      self.mapper.cpu_write(a, v)
+    }
+  }
+}
+
+export {Bus}

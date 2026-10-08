@@ -1,0 +1,55 @@
+# Mapper 2 (UxROM)。docs/14 参照。
+
+class UxROM {
+  bank: Long = 0  # $8000- 窓に映すバンク番号
+  new(.c) {
+    self.banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
+    if c.chr_rom.empty() {
+      c.chr_ram = repeat(8 * 1024, 0)  # UxROM は通常 CHR RAM 型
+    }
+    self.chr = c.chr_rom.empty() ? c.chr_ram : c.chr_rom
+    self.chr_writable = c.chr_rom.empty()
+  }
+
+  cpu_read(a) {
+    if a < 0x8000 {
+      return 0
+    }
+    if a < 0xC000 {
+      return self.c.prg_rom[self.bank * 0x4000 + (a - 0x8000)]  # 可変バンク窓
+    }
+    self.c.prg_rom[(self.banks - 1) * 0x4000 + (a - 0xC000)]  # 最終バンク固定窓
+  }
+  cpu_write(a, v) {
+    if a >= 0x8000 {
+      self.bank = v & self.banks - 1  # 書いた値がそのまま PRG バンク番号
+    }
+  }
+  ppu_read(a) {
+    self.chr[a & 0x1FFF]  # CHR はバンク切替なし
+  }
+  ppu_write(a, v) {
+    if self.chr_writable {
+      self.chr[a & 0x1FFF] = v  # CHR RAM 型のみ書き込み可
+    }
+  }
+  mirroring() {
+    self.c.mirroring  # ヘッダの固定値のまま
+  }
+
+  irq_pending() {
+    false
+  }
+  clear_irq() {}
+  ppu_a12(level) {}  # A12 を使わないマッパーは何もしない
+
+  # セーブステート（第 19 章）: 可変状態はバンク番号 1 つだけ
+  serialize(w) {
+    w.u8(self.bank)
+  }
+  deserialize(r) {
+    self.bank = r.u8()
+  }
+}
+
+export {UxROM}

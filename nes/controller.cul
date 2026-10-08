@@ -1,0 +1,52 @@
+# 標準コントローラ（$4016/$4017）。docs/12 参照。
+
+# NES コントローラのボタンビット割当
+let BTN_A = 1 << 0
+let BTN_B = 1 << 1
+let BTN_SELECT = 1 << 2
+let BTN_START = 1 << 3
+let BTN_UP = 1 << 4
+let BTN_DOWN = 1 << 5
+let BTN_LEFT = 1 << 6
+let BTN_RIGHT = 1 << 7
+
+class Controller {
+  state: Long = 0  # 現在押されているボタン
+  shift: Long = 0  # ラッチされたコピー
+  strobe: Bool = false
+  new() {}
+
+  set_state(btns) {
+    self.state = btns & 0xFF  # フロントエンドから
+  }
+
+  write(v) {
+    let s = v & 1 != 0
+    if self.strobe && !s {
+      self.shift = self.state  # strobe 立下りで現在のボタン状態をラッチ
+    }
+    self.strobe = s
+  }
+
+  read() {
+    if self.strobe {
+      return 0x40 | self.state & 1  # strobe 中は常に A を返す
+    }
+    let b = 0x40 | self.shift & 1        # 上位ビットは open bus 的な値
+    self.shift = self.shift >> 1 | 0x80  # 1 ビット送り出す（8 回後は常に 1）
+    b
+  }
+
+  serialize(w) {
+    w.u8(self.state)
+    w.u8(self.shift)
+    w.bool(self.strobe)
+  }
+  deserialize(r) {
+    self.state = r.u8()
+    self.shift = r.u8()
+    self.strobe = r.bool()
+  }
+}
+
+export {Controller, BTN_A, BTN_B, BTN_SELECT, BTN_START, BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT}

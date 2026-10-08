@@ -1,0 +1,62 @@
+# ヘッドレス実行ツール。ROM を N フレーム回し、フレームごとに画面の FNV-1a
+# ハッシュと音声サンプル数を 1 行ずつ出力する。C++ 版との突き合わせ・回帰
+# テスト用。
+#
+#   culebra --jit tools/frame_dump.cul <rom> <frames> [out.png] [script]
+#
+# script は "フレーム番号:ボタンビット" をカンマで並べたもの（例 "30:8,40:0"
+# = 30 フレーム目から START を押し、40 フレーム目で離す）。
+
+import system from '../nes/system.cul'
+import palette from '../nes/palette.cul'
+
+# 32bit FNV-1a。ARGB 1 ピクセルを 1 単位として混ぜる
+fn fb_hash(fb) {
+  mut h = 2166136261
+  for v in fb {
+    h = (h ^ v) * 16777619 & 0xFFFFFFFF
+  }
+  h
+}
+
+fn parse_script(s) {
+  if s == '' {
+    return {}
+  }
+  s.split(',').map(fn (item) {
+    let (f, m) = item.split_once(':')
+    (f.to_string(), to_long(m))
+  }).to_object()
+}
+
+let rom = Sys.argv[0]
+let frames = to_long(Sys.argv[1])
+let out = Sys.argv.get(2, '')
+let script = parse_script(Sys.argv.get(3, ''))
+
+let sys = system.System(rom)
+sys.apu.capture_samples = true
+mut btn = 0
+for f in 0..frames {
+  btn = script.get(to_string(f), btn)
+  sys.set_pad1(btn)
+  sys.run_frame()
+  let n = sys.take_audio().size()
+  println("{f} {fb_hash(sys.framebuffer()):08x} {n}")
+}
+if out != '' {
+  Canvas.init(system.WIDTH, system.HEIGHT)
+  let table = palette.ARGB_TABLE
+  let fb = sys.frame_indices()
+  for y in 0..system.HEIGHT {
+    for x in 0..system.WIDTH {
+      let c = table[fb[y * 256 + x]]
+      Canvas.set_pixel(
+        x,
+        y,
+        Canvas.rgba(c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF),
+      )
+    }
+  }
+  FS.write(out, Canvas.to_png())
+}

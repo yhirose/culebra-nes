@@ -1,0 +1,28 @@
+# テスト ROM を最後まで走らせて結果を見る（blargg の instr_test / mmc3_test_2 / sprite_hit_tests）
+
+import roms from './roms.cul'
+import system from '../nes/system.cul'
+
+# 1-clocking は MMC3 の起動（最終バンク固定）、PPUADDR / $2007 による A12 の動き、
+# IRQ 線が $E000 への応答まで上がったままであることを一度に見る
+@parametrize([
+  ('01-basics.nes', 60),
+  ('10-branches.nes', 120),
+  ('1-clocking.nes', 120),
+])
+fn blargg_instr_test(name, max_frames) {
+  let sys = system.System(roms.rom(name))
+  let (status, text) = roms.run_blargg(sys, max_frames)
+  assert_eq(status, 0, text)
+  assert_true(text.ends_with('Passed'), text)
+}
+
+# sprite_hit_tests はゼロページ $F8 に結果コードを置く（1 = 成功）。CHR-RAM の NROM
+@test
+fn sprite_hit_basics() {
+  let sys = system.System(roms.rom('01.basics.nes'))
+  for _ in 0..60 {
+    sys.run_frame()
+  }
+  assert_eq(sys.bus.ram[0xF8], 1)
+}

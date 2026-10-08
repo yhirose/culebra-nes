@@ -1,0 +1,61 @@
+# セーブステート（第 19 章）
+
+import roms from './roms.cul'
+import system from '../nes/system.cul'
+
+@test
+fn round_trip_is_identical() {
+  let sys = system.System(roms.rom('spritecans.nes'))
+  for _ in 0..10 {
+    sys.run_frame()
+  }
+  let s = sys.save_state_to_string()
+  sys.load_state_from_string(s)
+  assert_eq(sys.save_state_to_string(), s)
+}
+
+# セーブ → 数フレーム進める → ロード → 同じだけ進める、で同じ画面になる
+@test
+fn load_replays_the_same_frames() {
+  let sys = system.System(roms.rom('spritecans.nes'))
+  for _ in 0..5 {
+    sys.run_frame()
+  }
+  let s = sys.save_state_to_string()
+  for _ in 0..5 {
+    sys.run_frame()
+  }
+  let want = roms.fb_hash(sys.framebuffer())
+  sys.run_frame()  # 状態をずらしておく
+  sys.load_state_from_string(s)
+  for _ in 0..5 {
+    sys.run_frame()
+  }
+  assert_eq(roms.fb_hash(sys.framebuffer()), want)
+}
+
+@test
+fn file_save_and_load() {
+  let path = FS.join(FS.mkdtemp('nes-state'), 'test.st1')
+  defer {
+    FS.remove(FS.dirname(path), recursive: true)
+  }
+  let sys = system.System(roms.rom('01-basics.nes'))
+  for _ in 0..3 {
+    sys.run_frame()
+  }
+  sys.save_state(path)
+  let other = system.System(roms.rom('01-basics.nes'))
+  other.load_state(path)
+  assert_eq(other.save_state_to_string(), sys.save_state_to_string())
+}
+
+@test
+fn rejects_unknown_format() {
+  let sys = system.System(roms.rom('nestest.nes'))
+  let before = sys.save_state_to_string()
+  IO.capture(fn () {
+    sys.load_state_from_string(String.from_bytes(repeat(64, 0)))
+  })
+  assert_eq(sys.save_state_to_string(), before)
+}

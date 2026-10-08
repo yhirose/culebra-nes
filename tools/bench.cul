@@ -1,0 +1,15 @@
+# 速度計測。ROM を N フレーム回して 1 フレームあたりの時間を表示する。
+#
+#   culebra build tools/bench.cul -o bench && ./bench <rom> [frames]
+
+import system from '../nes/system.cul'
+
+let rom = Sys.argv[0]
+let frames = to_long(Sys.argv.get(1, '300'))
+let sys = system.System(rom)
+let t0 = Time.monotonic()
+for _ in 0..frames {
+  sys.run_frame()
+}
+let dt = Time.monotonic() - t0
+println("{frames} frames: {dt:.2f}s, {dt * 1000.0 / frames:.2f} ms/frame, {frames / dt:.1f} fps")

@@ -1,0 +1,202 @@
+# Mapper 4 (MMC3)。docs/14 参照。
+
+import cart from './cartridge.cul'
+
+class MMC3 {
+  bank_select: Long = 0
+  regs = [0, 0, 0, 0, 0, 0, 0, 0]
+  prg_slot = [0, 1, 0, 0]
+  chr_slot = [0, 1, 2, 3, 4, 5, 6, 7]
+  mirror_v: Bool = false
+  irq_latch: Long = 0
+  irq_counter: Long = 0
+  irq_reload: Bool = false
+  irq_enable: Bool = false
+  irq_pend: Bool = false
+  last_a12: Bool = false
+
+  new(.c) {
+    c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
+    self.prg_banks = c.prg_rom.size() / 0x2000
+    if c.chr_rom.empty() && c.chr_ram.empty() {
+      c.chr_ram = repeat(8 * 1024, 0)
+    }
+    self.chr_banks = c.chr_rom.empty() ? 8 : c.chr_rom.size() / 0x0400
+    self.has_chr_rom = !c.chr_rom.empty()
+    # 配列の既定値はインスタンス間で共有されないよう作り直す
+    self.regs = repeat(8, 0)
+    self.prg_slot = [0, 1, 0, 0]
+    self.chr_slot = iota(8)
+    self.remap()  # 電源投入時から $E000 は最終バンク固定（リセットベクタをここから読む）
+  }
+
+  cpu_read(a) {
+    let s = cart.sram_read(self.c, a)
+    if s != nil {
+      return s
+    }
+    if a < 0x8000 {
+      return 0
+    }
+    let bank = self.prg_slot[a - 0x8000 >> 13]
+    self.c.prg_rom[bank * 0x2000 + (a & 0x1FFF)]
+  }
+  cpu_write(a, v) {
+    if cart.sram_write(self.c, a, v) {
+      return
+    }
+    if a < 0x8000 {
+      return
+    }
+    match a & 0xE001 {
+      0x8000 => {
+        # バンクセレクト: bit0-2=次に書き込む対象レジスタ, bit6=PRGモード, bit7=CHRモード
+        self.bank_select = v
+        self.remap()  # モード変更を割当表に反映
+      },
+      0x8001 => {
+        # バンクデータ: $8000 で選んだレジスタ R0-R7 にバンク番号を設定
+        self.regs[self.bank_select & 7] = v
+        self.remap()  # 新しいバンク番号を割当表に反映
+      },
+      0xA000 => self.mirror_v = v & 1 != 0,  # ミラーリング切替: bit0 0=Vertical / 1=Horizontal
+      0xA001 => nil,                         # PRG RAM プロテクト: 今回は使わない
+      0xC000 => self.irq_latch = v,          # IRQ ラッチ: カウンタのリロード値を設定
+      0xC001 => self.irq_reload = true,      # IRQ リロード: 次の A12 立ち上がりでラッチ値からリロード
+      0xE000 => {
+        # IRQ 無効化: 以降の IRQ を抑止し、保留中の IRQ もクリア
+        self.irq_enable = false
+        self.irq_pend = false
+      },
+      _ => self.irq_enable = true,  # $E001: IRQ 有効化
+    }
+  }
+  # CHR 領域 $0000-$1FFF の読み出し。1KB×8 スロットに分割し、
+  # chr_slot の割当表でバンク変換してから ROM/RAM を参照する
+  ppu_read(a) {
+    let slot = a >> 10 & 7                                 # 1KB 単位のスロット番号 ($0000-→0, ..., $1C00-→7)
+    let off = self.chr_slot[slot] * 0x0400 + (a & 0x03FF)  # バンク番号×1KB + バンク内オフセット
+    if self.has_chr_rom {
+      return self.c.chr_rom[off]  # CHR ROM 搭載カート
+    }
+    self.c.chr_ram[off & 0x1FFF]  # CHR RAM 型は 8KB に丸めて参照
+  }
+  # CHR 領域への書き込み。CHR ROM 搭載カートでは無視し、
+  # CHR RAM 型のみ read と同じバンク変換で RAM に書き込む
+  ppu_write(a, v) {
+    if !self.has_chr_rom {
+      let slot = a >> 10 & 7
+      let off = self.chr_slot[slot] * 0x0400 + (a & 0x03FF)
+      self.c.chr_ram[off & 0x1FFF] = v
+    }
+  }
+  mirroring() {
+    self.mirror_v ? cart.HORIZONTAL : cart.VERTICAL
+  }
+  irq_pending() {
+    self.irq_pend  # System が毎ステップ確認→CPUへIRQ
+  }
+  clear_irq() {
+    self.irq_pend = false  # CPUが割込受理→クリア
+  }
+
+  # セーブステート（第 19 章）: バンク割当と IRQ カウンタの状態を全部流す
+  serialize(w) {
+    w.u8(self.bank_select)
+    w.bytes(self.regs)
+    for s in self.prg_slot {
+      w.i64(s)
+    }
+    for s in self.chr_slot {
+      w.i64(s)
+    }
+    w.bool(self.mirror_v)
+    w.u8(self.irq_latch)
+    w.u8(self.irq_counter)
+    w.bool(self.irq_reload)
+    w.bool(self.irq_enable)
+    w.bool(self.irq_pend)
+    w.bool(self.last_a12)
+  }
+  deserialize(r) {
+    self.bank_select = r.u8()
+    r.bytes_into(self.regs)
+    for i in 0..4 {
+      self.prg_slot[i] = r.i64()
+    }
+    for i in 0..8 {
+      self.chr_slot[i] = r.i64()
+    }
+    self.mirror_v = r.bool()
+    self.irq_latch = r.u8()
+    self.irq_counter = r.u8()
+    self.irq_reload = r.bool()
+    self.irq_enable = r.bool()
+    self.irq_pend = r.bool()
+    self.last_a12 = r.bool()
+  }
+
+  # $8000/$8001 で設定された bank_select と regs から、
+  # PRG (8KB×4) / CHR (1KB×8) 各スロットのバンク割当表を作り直す
+  remap() {
+    let prg_swap = self.bank_select & 0x40 != 0  # bit6: $8000 と $C000 の割当を交換
+    let chr_swap = self.bank_select & 0x80 != 0  # bit7: CHR の前半/後半を交換
+    let last = self.prg_banks - 1                # 最終 8KB バンク番号
+    let r = self.regs
+    let ps = self.prg_slot
+    if !prg_swap {
+      ps[0] = r[6] & self.prg_banks - 1  # $8000-: R6 で可変
+      ps[2] = last - 1                   # $C000-: 最後から 2 番目に固定
+    } else {
+      ps[0] = last - 1                   # $8000-: 最後から 2 番目に固定
+      ps[2] = r[6] & self.prg_banks - 1  # $C000-: R6 で可変
+    }
+    ps[1] = r[7] & self.prg_banks - 1  # $A000-: R7 で常に可変
+    ps[3] = last                       # $E000-: 常に最終バンク（割込ベクタを保持）
+
+    let cs = self.chr_slot
+    if !chr_swap {
+      # R0/R1 は 2KB 単位（偶数・奇数ペア）→ $0000-、R2-R5 は 1KB 単位 → $1000-
+      cs[0] = r[0] & 0xFE
+      cs[1] = r[0] | 1
+      cs[2] = r[1] & 0xFE
+      cs[3] = r[1] | 1
+      cs[4] = r[2]
+      cs[5] = r[3]
+      cs[6] = r[4]
+      cs[7] = r[5]
+    } else {
+      # 交換モード: R2-R5 → $0000-、R0/R1 の 2KB ペア → $1000-
+      cs[0] = r[2]
+      cs[1] = r[3]
+      cs[2] = r[4]
+      cs[3] = r[5]
+      cs[4] = r[0] & 0xFE
+      cs[5] = r[0] | 1
+      cs[6] = r[1] & 0xFE
+      cs[7] = r[1] | 1
+    }
+  }
+  # PPU アドレス線 A12 (bit12) の水準を受け取り、0→1 の立ち上がりで IRQ カウンタを進める。
+  # 水準を知らせるのは PPU で、描画中はパターンのフェッチ区間が替わるとき（BG→スプライト、
+  # スプライト→BG）、描画していないときは CPU が $2006 / $2007 でアドレスを動かしたとき。
+  # BG=$0xxx / スプライト=$1xxx の構成なら、スプライトが 1 つもなくても
+  # 走査線ごとに 1 回立ち上がるので、ライン単位のカウンタとして働く
+  ppu_a12(a12) {
+    if a12 && !self.last_a12 {
+      # 立ち上がりエッジのみ処理
+      if self.irq_counter == 0 || self.irq_reload {
+        self.irq_counter = self.irq_latch  # $C000 のラッチ値をリロード
+        self.irq_reload = false
+      } else {
+        self.irq_counter -= 1
+      }
+      if self.irq_counter == 0 && self.irq_enable {
+        self.irq_pend = true  # 0になった→IRQ要求。実際の差替はゲームのIRQハンドラが行う
+      }
+    }
+    self.last_a12 = a12  # 次回のエッジ検出用に保存
+  }
+}
+
+export {MMC3}

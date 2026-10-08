@@ -92,7 +92,7 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 
 確認した内容は次のとおりです。
 
-- `culebra test tests` — 34 件（nestest ログ 8991 行の一致、blargg テストの合格（MMC3 の `1-clocking` を含む）、C++ 版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU 高速版と 1 サイクル版の一致、各マッパーとコントローラ）。
+- `culebra test tests` — 36 件（nestest ログ 8991 行の一致、blargg テストの合格（MMC3 の `1-clocking` を含む）、C++ 版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU 高速版と 1 サイクル版の一致、各マッパーとコントローラ）。
 - `tools/frame_dump.cul` で上記 9 本の ROM を 120〜600 フレーム回しました。すべてのフレームで、画面ハッシュと音声サンプル数が C++ 版と一致しています。
 - `official_only.nes`（MMC1、1855 フレーム）は「All 16 tests passed」になります。
 - AOT ビルドの速度は、この環境（WSL2、Culebra 0.7.0-234）でエミュレーション本体が約 9 ms/フレーム、音声生成・巻き戻し用スナップショット・描画を含めたヘッドレス実行で約 12 ms/フレームです（60fps の 1 フレーム 16.7 ms に収まります）。

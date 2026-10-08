@@ -5,6 +5,7 @@ class CNROM {
   new(.c) {
     # PRG は NROM と同じ固定マップ（16KB カートはミラー）
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
+    self.chr_mask = c.chr_rom.size() - 1  # ROM より大きいバンク番号は折り返す
   }
 
   cpu_read(a) {
@@ -20,7 +21,7 @@ class CNROM {
   }
   # CHR 8KB 窓を丸ごと chr_bank に差し替える
   ppu_read(a) {
-    self.c.chr_rom[self.chr_bank * 0x2000 + (a & 0x1FFF)]
+    self.c.chr_rom[self.chr_bank * 0x2000 + (a & 0x1FFF) & self.chr_mask]
   }
   ppu_write(a, v) {}  # CHR ROM 固定なので書き込みは無視
   mirroring() {

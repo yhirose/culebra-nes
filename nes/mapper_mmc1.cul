@@ -14,6 +14,9 @@ class MMC1 {
       c.chr_ram = repeat(8 * 1024, 0)
     }
     self.prg_banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
+    # ROM より大きいバンク番号は折り返す（上位ビットは実機でも配線されていない）
+    self.prg_mask = c.prg_rom.size() - 1
+    self.chr_mask = c.chr_rom.size() - 1
     self.has_chr_rom = !c.chr_rom.empty()
   }
 
@@ -23,7 +26,7 @@ class MMC1 {
       return s
     }
     if a >= 0x8000 {
-      return self.c.prg_rom[self.map_prg(a)]  # モード依存の変換は map_prg に集約
+      return self.c.prg_rom[self.map_prg(a) & self.prg_mask]  # モード依存の変換は map_prg に集約
     }
     0
   }
@@ -58,7 +61,7 @@ class MMC1 {
   ppu_read(a) {
     let off = self.map_chr(a)
     if self.has_chr_rom {
-      return self.c.chr_rom[off]
+      return self.c.chr_rom[off & self.chr_mask]
     }
     self.c.chr_ram[off & 0x1FFF]  # CHR RAM 型は 8KB に丸めて参照
   }

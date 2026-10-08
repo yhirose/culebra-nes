@@ -74,8 +74,9 @@ class MMC3 {
   # CHR 領域 $0000-$1FFF の読み出し。1KB×8 スロットに分割し、
   # chr_slot の割当表でバンク変換してから ROM/RAM を参照する
   ppu_read(a) {
-    let slot = a >> 10 & 7                                 # 1KB 単位のスロット番号 ($0000-→0, ..., $1C00-→7)
-    let off = self.chr_slot[slot] * 0x0400 + (a & 0x03FF)  # バンク番号×1KB + バンク内オフセット
+    let slot = a >> 10 & 7                               # 1KB 単位のスロット番号 ($0000-→0, ..., $1C00-→7)
+    let bank = self.chr_slot[slot] & self.chr_banks - 1  # ROM より大きいバンク番号は折り返す
+    let off = bank * 0x0400 + (a & 0x03FF)               # バンク番号×1KB + バンク内オフセット
     if self.has_chr_rom {
       return self.c.chr_rom[off]  # CHR ROM 搭載カート
     }

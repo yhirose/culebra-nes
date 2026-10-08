@@ -68,6 +68,59 @@ fn table_mixer_matches_mix_sample() {
   }
 }
 
+# エンベロープ・音長・スイープが実際に変わる設定で 5 チャンネルを直接鳴らす
+# （spritecans はイベントのサイクルで音量が変わらず、下の違いが表に出ない）
+fn make_decaying_apu() {
+  let apu = system.System(roms.rom('nestest.nes')).apu
+  apu.capture_samples = true
+  apu.write_status(0x0F)
+  apu.write(0x4000, 0x80)  # pulse1: エンベロープ減衰、音長あり
+  apu.write(0x4002, 0xFD)
+  apu.write(0x4003, 0x18)  # 音長インデックス 3 → 2（half frame 2 回で消える）
+  apu.write(0x4004, 0xBF)  # pulse2: 固定音量 15、音長停止
+  apu.write(0x4005, 0x81)  # スイープ: 毎 half frame に周期を 1.5 倍（やがてミュート域へ）
+  apu.write(0x4006, 0x40)
+  apu.write(0x4007, 0x08)
+  apu.write(0x4008, 0x05)  # triangle: 線形カウンタ 5
+  apu.write(0x400A, 0x80)
+  apu.write(0x400B, 0x08)
+  apu.write(0x400C, 0x00)  # noise: エンベロープ減衰
+  apu.write(0x400E, 0x04)
+  apu.write(0x400F, 0x08)
+  apu
+}
+
+# フレームカウンタのイベントが起きるサイクルも、step_cpu_cycle() と同じ
+# 「タイマ → イベント → ミキサ」の順で音を作ること（C++ 版の順序）
+@test
+fn run_mixes_after_frame_event() {
+  let fast = make_decaying_apu()
+  let slow = make_decaying_apu()
+  let total = 150000  # 約 5 フレーム。エンベロープが 15 → 0 まで減衰しきる長さ
+  mut done = 0
+  mut k = 0
+  while done < total {
+    let n = Math.min(2 + k % 6, total - done)  # CPU 命令 1 つぶん（2〜7 サイクル）ずつ
+    fast.run(n)
+    done += n
+    k += 1
+  }
+  for _ in 0..total {
+    slow.step_cpu_cycle()
+  }
+  let got = fast.take_samples()
+  let want = slow.take_samples()
+  assert_eq(got.size(), want.size(), 'sample count')
+  for i in 0..got.size() {
+    assert_close(got[i], want[i], 1e-12, "sample {i}")
+  }
+  let wf = ser.StateWriter()
+  fast.serialize(wf)
+  let ws = ser.StateWriter()
+  slow.serialize(ws)
+  assert_eq(wf.to_string(), ws.to_string(), 'channel state')
+}
+
 @test
 fn length_counter_and_status() {
   let sys = system.System(roms.rom('nestest.nes'))

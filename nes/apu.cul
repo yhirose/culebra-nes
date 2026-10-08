@@ -872,10 +872,11 @@ class APU {
   #
   # 毎サイクル動くのは各チャンネルのタイマ（とフレームカウンタの計数）だけで、
   # 音長・エンベロープ・スイープはフレームカウンタのイベント（1 フレームに
-  # 4 回程度）でしか変わらない。そこで次のイベントまでを 1 区間として、
-  # タイマをローカル変数で回し、区間の終わりにフィールドへ書き戻してから
-  # イベントを処理する。サンプルを作る（capture_samples）ときは毎サイクル
-  # ミキサを通す必要があるので step_cpu_cycle() を使う。
+  # 4 回程度）でしか変わらない。そこで次のイベントの手前までを 1 区間として、
+  # タイマをローカル変数で回し、区間の終わりにフィールドへ書き戻す。
+  # イベントが起きるサイクルだけは step_cpu_cycle() で進める。そのサイクルの
+  # 音は「タイマ → イベント → ミキサ」の順、つまりイベント後の音量で作る
+  # 必要があり、区間内は一定という前提が崩れるため。
   # capture_samples が true のときは、mix_sample() を毎サイクル呼ぶ代わりに
   # 表引きミキサ（PULSE_TABLE/TND_TABLE）で合成する。値は mix_sample() と
   # 同じ式を前計算しただけなので一致する（tests/test_apu.cul で step_cpu_cycle()
@@ -900,7 +901,7 @@ class APU {
     while left > 0 {
       let fsc = self.frame_step_cycle
       let next = self.next_frame_event()
-      let chunk = next > 0 ? Math.min(left, next - fsc) : left
+      let chunk = next > 0 ? Math.min(left, next - fsc - 1) : left
 
       mut p1_timer = p1.timer
       let p1_period = p1.timer_period
@@ -1021,8 +1022,19 @@ class APU {
       dmc.timer = d_timer
       self.frame_step_cycle = fsc + chunk
       left -= chunk
-      if self.frame_step_cycle == next {
-        self.frame_counter_event(next)
+      if left > 0 && fsc + chunk + 1 == next {
+        self.cpu_cycle_count = cnt
+        self.mix_acc = mix_acc
+        self.mix_n = mix_n
+        self.sample_acc = sample_acc
+        self.low_pass_prev = low_pass_prev
+        self.step_cpu_cycle()
+        cnt = self.cpu_cycle_count
+        mix_acc = self.mix_acc
+        mix_n = self.mix_n
+        sample_acc = self.sample_acc
+        low_pass_prev = self.low_pass_prev
+        left -= 1
       }
     }
     self.cpu_cycle_count = cnt

@@ -1,0 +1,52 @@
+# 音声出力段。APU が作ったサンプル列を、ホストの音声ストリーム（Audio.PCM）へ渡す。
+# C++ 版の main.cpp では、SDL_QueueAudio と、キューの残量を見るウェイトに当たる。
+#
+# ストリームは block フレームのブロックを 2 つ持つ二重バッファで、デバイスが
+# 1 つを鳴らし終えるたびに、次の 1 つを受け取れるようになる。守ることは 2 つ。
+#
+# 1. 渡すのは満杯のブロックだけ。満杯でないブロックは残りを無音で埋めて
+#    鳴らされるので、「ブツッ」というノイズになる。
+# 2. 音を消費する速さを決めるのは音声デバイスの時計（毎秒 SAMPLE_RATE フレーム）で、
+#    エミュレータがそれより遅いと、渡すブロックが尽きて音が途切れる。C++ 版は
+#    キューの残量でループの速さそのものを決めるが、こちらの tick は Canvas が
+#    60fps を上限に刻むので、実機（約 60.1fps）ぶんの音には必ず足りなくなる。
+#    そこで、手元の残りが 1 ブロックを切ったら behind() で知らせる。フロント
+#    エンドはそのとき 1 フレーム余分に進めて追いつく。
+
+# 手元に溜めておく上限（ブロック数）。ふだんは 3 ブロック未満に収まる。超えるのは
+# デバイスが止まっているか、tick に上限がなくて作りすぎているとき（ヘッドレス実行）。
+let MAX_BLOCKS = 4
+
+class AudioOut {
+  # stream は needed() / push(samples) / submit() を持つもの（Audio.PCM）
+  new(.stream, .block: Long) {
+    self.queue = []  # まだストリームへ渡していないサンプル
+  }
+
+  # できたサンプルを受け取る
+  write(samples) {
+    self.queue.extend(samples)
+    self.pump()
+    let n = self.queue.size()
+    if n > self.block * MAX_BLOCKS {
+      self.queue = self.queue.slice(n - self.block, n)  # 古いほうを捨てる
+    }
+  }
+
+  # ストリームが受け取れる間、満杯のブロックを渡す
+  pump() {
+    while self.queue.size() >= self.block && self.stream.needed() > 0 {
+      self.stream.push(self.queue.slice(0, self.block))
+      self.stream.submit()
+      self.queue = self.queue.slice(self.block, self.queue.size())
+    }
+  }
+
+  # エミュレータが音声デバイスの時計に遅れているか。次に空くブロックへすぐ渡せる
+  # 1 ブロックが手元に無ければ、遅れている。
+  behind() {
+    self.queue.size() < self.block
+  }
+}
+
+export {AudioOut}

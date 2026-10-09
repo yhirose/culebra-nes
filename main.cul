@@ -1,7 +1,8 @@
 # NES エミュレータのフロントエンド（C++ 版 main.cpp の Culebra 移植）。docs/18-19 参照。
 #
-# C++ 版の SDL2 の代わりに Culebra 標準の Canvas を使う。Canvas.run が毎フレーム
-# tick を呼び、tick の中で「入力 → 1 フレーム実行 → 描画 → 音」を 1 周する。
+# C++ 版の SDL2 の代わりに Culebra 標準の Canvas を使う。Canvas.run が画面の更新ごとに
+# tick を呼び、tick の中で「入力 → フレーム実行（ふつう 1 フレーム。音が遅れていれば
+# もう 1 フレーム。できた音もここで渡す）→ 描画」を 1 周する。
 #
 #   culebra build main.cul -o build/nes && ./build/nes roms/spritecans.nes   # おすすめ（先に mkdir build）
 #   culebra --jit main.cul roms/spritecans.nes                               # 起動に数十秒かかる
@@ -20,6 +21,7 @@ import system from './nes/system.cul'
 import palette from './nes/palette.cul'
 import ctl from './nes/controller.cul'
 import apu_mod from './nes/apu.cul'
+import audio_out from './nes/audio_out.cul'
 
 # ---- コマンドライン ----------------------------------------------------------
 fn parse_args(argv) {
@@ -132,36 +134,48 @@ fn draw_pattern_tables() {
 # APU の非線形ミキサ（run(n) の表引き版）が作る実サンプル列を、C++ 版と同じ
 # 波形のまま Audio.PCM でストリーム再生する。tone の内蔵シンセによる近似と
 # 違い、DMC（サンプル再生）も含めた全チャンネルがそのまま鳴る。
+# ストリームへの受け渡しは audio_out が受け持つ（ブロック単位で渡す理由もそちら）。
 #
-# 1 tick で作られるサンプル数（≈735 @ 44.1kHz/60fps）は push が一度に
-# 取ってくれる量と必ずしも一致しないので、取り切れなかった分は pcm_pending に
-# 残し、次の tick の分と合わせて続きから push する。
-let PCM_BUFFER = 1024  # Audio.PCM.new の buffer。1024 が既定の目安（docs/stdlib.md 参照）
+# PCM_BUFFER は 1 ブロックのフレーム数。鳴らし終えたブロックは、次のブロックが
+# 鳴り終わる（1024 フレーム ≈ 23ms）までに埋めないと音が途切れる。埋める機会は
+# tick の頭と 1 フレーム進めるごとで、その間隔（10ms 強）より十分長い。
+let PCM_BUFFER = 1024
 sys.apu.capture_samples = true
 let pcm = Audio.PCM.new(apu_mod.SAMPLE_RATE, 1, PCM_BUFFER)
 pcm.play()
-mut pcm_pending = []
-
-fn pump_audio() {
-  pcm_pending.extend(sys.take_audio())
-  let took = pcm.push(pcm_pending)
-  pcm_pending = pcm_pending.slice(took, pcm_pending.size()) if took > 0
-  pcm.submit()
-}
+let audio = audio_out.AudioOut(pcm, PCM_BUFFER)
 
 # ---- メインループ --------------------------------------------------------------
 let REWIND_MAX = 300  # 巻き戻し（第 19 章）: 約 5 秒ぶん（1 ステート ≈ 136KB × 300 ≈ 40MB）
+let TICK_HZ = 60      # Canvas が tick を刻む速さの上限
+let TICK_SECS = 1.0 / TICK_HZ
 let state_path = rom_path + '.st1'
 
 mut rewind_buf = Deque.new()
 mut show_patterns = false
 mut turbo = false
-mut frame_count = 0
+mut frame_count = 0  # 進めたフレーム数（tick の回数ではない）
 mut fps_frames = 0
 mut fps_last = Time.monotonic()
 
+# 1 フレーム進める。巻き戻し用にステートを残し、できた音を出力段へ渡す
+fn step_frame() {
+  sys.run_frame()
+  rewind_buf.push_back(sys.save_state_to_string())
+  rewind_buf.pop_front() if rewind_buf.size() > REWIND_MAX
+  audio.write(sys.take_audio())
+  frame_count += 1
+}
+
+# --frames で指定したフレーム数を進め終えたか
+fn done() {
+  opts.frames > 0 && frame_count >= opts.frames
+}
+
 Canvas.title('NES')
 Canvas.run(system.WIDTH, system.HEIGHT, fn () {
+  audio.pump()  # 前の tick を待つ間に鳴らし終えたブロックを埋める
+
   # イベント処理: その場で押されたキー（ホットキー）と、押しっぱなしのキー
   for k in Canvas.key_queue() {
     match k {
@@ -176,9 +190,9 @@ Canvas.run(system.WIDTH, system.HEIGHT, fn () {
   let want_turbo = Canvas.key('tab')  # 押している間だけターボ（フレームレート上限を外す）
   if want_turbo != turbo {
     turbo = want_turbo
-    Canvas.target_fps(turbo ? 0 : 60)
-    # ターボ中はフレームが実時間より速く進むので、サンプルを作り続けると
-    # pcm_pending が際限なく溜まる。ターボの間は生成自体を止める。
+    Canvas.target_fps(turbo ? 0 : TICK_HZ)
+    # ターボ中はフレームが実時間より速く進み、作った音は鳴らしきれない。
+    # ターボの間は生成自体を止める。
     sys.apu.capture_samples = !turbo
   }
   sys.set_pad1(poll_keys() | poll_gamepad())
@@ -187,10 +201,16 @@ Canvas.run(system.WIDTH, system.HEIGHT, fn () {
   if Canvas.key('r') && !rewind_buf.empty() {
     sys.load_state_from_string(rewind_buf.pop_back())  # fb も復元されるので描画はこのままでよい
   } else {
-    sys.run_frame()
-    rewind_buf.push_back(sys.save_state_to_string())
-    if rewind_buf.size() > REWIND_MAX {
-      rewind_buf.pop_front()
+    let t0 = Time.monotonic()
+    step_frame()
+    # 音声デバイスは実時間どおりに音を消費するが、tick は 60fps が上限で、実機の
+    # 約 60.1fps には必ず届かない。そのぶん音が足りなくなって途切れるので、
+    # 遅れていたらこの tick でもう 1 フレーム進めて追いつく（画面は 1 コマ飛ぶ）。
+    # 1 フレームに tick 1 回ぶん以上かかるマシンでは追いつけず、表示が半分に
+    # 落ちるだけなので進めない。
+    let can_catch_up = Time.monotonic() - t0 < TICK_SECS
+    if sys.apu.capture_samples && audio.behind() && can_catch_up && !done() {
+      step_frame()
     }
   }
 
@@ -199,9 +219,9 @@ Canvas.run(system.WIDTH, system.HEIGHT, fn () {
     # パターンテーブルを毎フレーム描き直す（CHR-RAM の書き換えも見える）
     draw_pattern_tables()
   }
-  pump_audio()
 
-  # 実測 fps 表示（1 秒ごとにタイトルバーを更新。ペーシングの検証用）
+  # 実測 fps 表示（1 秒ごとにタイトルバーを更新。ペーシングの検証用）。
+  # 画面を更新した回数（tick）で、追いつくために余分に進めたフレームは数えない。
   fps_frames += 1
   let now = Time.monotonic()
   if now - fps_last >= 1.0 {
@@ -210,8 +230,7 @@ Canvas.run(system.WIDTH, system.HEIGHT, fn () {
     fps_last = now
   }
 
-  frame_count += 1
-  opts.frames == 0 || frame_count < opts.frames
+  !done()
 }, frames: opts.frames > 0 ? opts.frames : 600)
 
 if opts.shot != nil {

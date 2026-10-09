@@ -1,0 +1,119 @@
+# 音声出力段: 満杯のブロックだけを渡すことと、音声デバイスの時計に追従すること
+
+import audio_out from '../nes/audio_out.cul'
+
+let RATE = 44100
+let BLOCK = 1024
+let NES_FPS = 60.0988               # 実機（NTSC）のフレームレート
+let FRAME_SAMPLES = RATE / NES_FPS  # 1 フレームぶんのサンプル数（≈ 733.8）
+let FRAME = 734                     # 同じく、端数を切り上げた個数
+
+# Audio.PCM の代役。block フレームのブロック 2 つを持ち、play(n) で n フレーム鳴らす。
+class FakeStream {
+  new(.block) {
+    self.pending = []  # push 済みで submit 前のサンプル
+    self.buffered = 0  # 受け取って、まだ鳴らしていないフレーム数
+    self.taken = []    # 受け取ったサンプル（順番どおり）
+    self.padded = 0    # 満杯でないブロックを埋めた無音のフレーム数
+    self.starved = 0   # 鳴らすものが無かったフレーム数
+  }
+  # 2 つのうち 1 つでも鳴らし終えていれば、1 ブロック受け取れる
+  needed() {
+    self.buffered <= self.block ? self.block : 0
+  }
+  push(samples) {
+    let took = Math.min(samples.size(), self.block - self.pending.size())
+    self.pending.extend(samples.slice(0, took))
+    took
+  }
+  submit() {
+    let n = self.pending.size()
+    return 0 if n == 0 || self.needed() == 0
+    self.taken.extend(self.pending)
+    self.padded += self.block - n
+    self.buffered += self.block
+    self.pending = []
+    n
+  }
+  play(n) {
+    self.starved += Math.max(0, n - self.buffered)
+    self.buffered = Math.max(0, self.buffered - n)
+  }
+}
+
+# 画面ループを tick_hz で secs 秒ぶん回し、進めたフレーム数を返す。1 回の tick は
+# main.cul と同じ「1 フレーム進め、遅れていればもう 1 フレーム」。
+fn run_loop(out, stream, tick_hz, secs) {
+  mut frames = 0
+  mut to_play = 0.0
+  mut to_make = 0.0
+  let step_frame = fn () {
+    to_make += FRAME_SAMPLES
+    let n = Math.floor(to_make)
+    to_make -= n
+    out.write(repeat(n, 0.0))
+    frames += 1
+  }
+  for _ in 0..Math.round(tick_hz * secs) {
+    to_play += RATE / tick_hz  # 前の tick からの間にデバイスが鳴らしたぶん
+    let n = Math.floor(to_play)
+    to_play -= n
+    stream.play(n)
+    out.pump()
+    step_frame()
+    step_frame() if out.behind()
+  }
+  frames
+}
+
+@test
+fn hands_over_only_full_blocks_in_order() {
+  let stream = FakeStream(BLOCK)
+  let out = audio_out.AudioOut(stream, BLOCK)
+  let total = FRAME * 20
+  for i in 0..20 {
+    out.write(iota(i * FRAME, (i + 1) * FRAME))
+    stream.play(FRAME)
+  }
+  assert_eq(stream.padded, 0)
+  assert_eq(stream.taken.size() % BLOCK, 0)
+  assert_eq(stream.taken.size() + out.queue.size(), total, 'nothing lost')
+  assert_eq(stream.taken, iota(stream.taken.size()))
+}
+
+# tick が実機より遅くても（60fps の上限でも、それを下回っても）、作る音の量は
+# デバイスが消費する量に揃う = エミュレータは実機の速さで進む
+@parametrize([(50.0,), (57.9,), (60.0,)])
+fn follows_the_device_clock(tick_hz) {
+  let stream = FakeStream(BLOCK)
+  let out = audio_out.AudioOut(stream, BLOCK)
+  run_loop(out, stream, tick_hz, 1)  # 鳴り始め（ブロックが溜まるまで）は数えない
+  stream.starved = 0
+  let secs = 10
+  let frames = run_loop(out, stream, tick_hz, secs)
+  assert_eq(stream.starved, 0, 'no gap')
+  assert_eq(stream.padded, 0, 'no padding')
+  assert_close(to_float(frames), NES_FPS * secs, 2.0, 'frames')
+}
+
+# tick が実機と同じ速さなら、余分なフレームは進めない（コマ飛びしない）
+@test
+fn one_frame_per_tick_when_in_step() {
+  let stream = FakeStream(BLOCK)
+  let out = audio_out.AudioOut(stream, BLOCK)
+  run_loop(out, stream, NES_FPS, 1)
+  let frames = run_loop(out, stream, NES_FPS, 10)
+  assert_le(frames - Math.round(NES_FPS * 10), 1)
+}
+
+# デバイスが音を消費しなくても溜め込まず、フレームを余分に進めもしない
+@test
+fn bounded_when_the_device_stalls() {
+  let stream = FakeStream(BLOCK)
+  let out = audio_out.AudioOut(stream, BLOCK)
+  for _ in 0..600 {
+    out.write(repeat(FRAME, 0.0))
+    assert_le(out.queue.size(), BLOCK * 4)
+  }
+  assert_false(out.behind())
+}

@@ -52,6 +52,7 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 | `nes/controller.cul` | `controller.cpp` `buttons.hpp` | コントローラとボタンビット |
 | `nes/serialize.cul` | `serialize.hpp` | セーブステートの直列化 |
 | `nes/system.cul` | `system.cpp` | 全体の配線・1 フレーム実行・SRAM・セーブステート |
+| `nes/audio_out.cul` | `main.cpp`（音声キュー） | 音声出力段（ブロック単位の受け渡しと、音声デバイスの時計への追従） |
 | `main.cul` | `main.cpp` | Canvas フロントエンド |
 | `tools/nestest_runner.cul` | `tools/nestest_runner.cpp` | nestest を走らせて `my.log` を出力 |
 | `tools/frame_dump.cul` | — | ヘッドレスで N フレーム回し、フレームごとの画面ハッシュと音声サンプル数を出力（C++ 版との照合用） |
@@ -74,6 +75,11 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
   ARGB に直した値は C++ 版と一致します。
 - **音。** APU の非線形ミキサが作る 44.1kHz のサンプル列（`apu.capture_samples = true`）を、`Audio.PCM` でそのまま流して鳴らします。
   C++ 版と同じ波形で、DMC（サンプル再生）も含めた全チャンネルが鳴ります（サンプル列はテストで C++ 版と照合しています）。
+- **速さの合わせ方。** C++ 版は、SDL の音声キューの残量が減るのを待つことで、ループの速さを音声デバイスの時計に合わせます。
+  こちらは `Canvas` が 60fps を上限に tick を刻むので、1 tick に 1 フレームでは実機（約 60.1fps）ぶんの音に足りず、音が途切れます。
+  そこで、渡す音が足りなくなりそうな tick でだけ、もう 1 フレーム進めます（`nes/audio_out.cul`）。
+  ゲームの速さと音の高さは実機どおりになり、その tick では画面が 1 コマ飛びます（tick が 58fps なら 1 秒に 2 回ほど）。
+  タイトルバーの fps は画面を更新した回数（tick）です。
 - **パターンテーブル表示。** C++ 版は別ウィンドウに縦 2 枚で出します。Canvas はウィンドウが 1 枚なので、$0000 と $1000 を横に並べて画面上部に重ねます。
 - **セーブステートの形式。** 同じ順序で状態を流しますが、C++ 版の構造体をそのまま書き出す形式とは互換性がありません。
 - **ROM の大きさを超えるバンク番号。** どのマッパーも、ROM（CHR RAM 型なら RAM）の大きさで折り返します。
@@ -97,7 +103,7 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 
 確認した内容は次のとおりです。
 
-- `culebra test tests` — 64 件（nestest ログ 8991 行の一致、blargg テストの合格（MMC3 の `1-clocking` を含む）、C++ 版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU 高速版と 1 サイクル版の一致、各マッパーとコントローラ）。
+- `culebra test tests` — 70 件（nestest ログ 8991 行の一致、blargg テストの合格（MMC3 の `1-clocking` を含む）、C++ 版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU 高速版と 1 サイクル版の一致、音声出力段の受け渡しと追従、各マッパーとコントローラ）。
 - `tools/frame_dump.cul` で上記 9 本の ROM を 120〜600 フレーム回しました。すべてのフレームで、画面ハッシュと音声サンプル数が C++ 版と一致しています。
 - `official_only.nes`（MMC1、1855 フレーム）は「All 16 tests passed」になります。
 - AOT ビルドの速度は、この環境（WSL2、Culebra 0.7.0-234）でエミュレーション本体が約 9 ms/フレーム、音声生成・巻き戻し用スナップショット・描画を含めたヘッドレス実行で約 12 ms/フレームです（60fps の 1 フレーム 16.7 ms に収まります）。

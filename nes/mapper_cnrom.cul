@@ -1,11 +1,15 @@
 # Mapper 3 (CNROM)。docs/14 参照。
 
+import cart from './cartridge.cul'
+
 class CNROM {
   chr_bank: Long = 0  # $0000-$1FFF に映す CHR 8KB バンク
   new(.c) {
     # PRG は NROM と同じ固定マップ（16KB カートはミラー）
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
-    self.chr_mask = c.chr_rom.size() - 1  # ROM より大きいバンク番号は折り返す
+    self.chr = cart.chr_store(c)
+    self.chr_writable = c.chr_rom.empty()
+    self.chr_banks = self.chr.size() / 0x2000  # CHR 8KB バンク総数
   }
 
   cpu_read(a) {
@@ -16,14 +20,19 @@ class CNROM {
   }
   cpu_write(a, v) {
     if a >= 0x8000 {
-      self.chr_bank = v & 3  # 下位 2bit が CHR バンク番号
+      # 下位 2bit が CHR バンク番号。ROM より大きい番号は折り返す
+      self.chr_bank = (v & 3) % self.chr_banks
     }
   }
   # CHR 8KB 窓を丸ごと chr_bank に差し替える
   ppu_read(a) {
-    self.c.chr_rom[self.chr_bank * 0x2000 + (a & 0x1FFF) & self.chr_mask]
+    self.chr[self.chr_bank * 0x2000 + (a & 0x1FFF)]
   }
-  ppu_write(a, v) {}  # CHR ROM 固定なので書き込みは無視
+  ppu_write(a, v) {
+    if self.chr_writable {
+      self.chr[self.chr_bank * 0x2000 + (a & 0x1FFF)] = v  # CHR RAM 型のみ書き込み可
+    }
+  }
   mirroring() {
     self.c.mirroring  # ヘッダの固定値のまま
   }
@@ -39,7 +48,7 @@ class CNROM {
     w.u8(self.chr_bank)
   }
   deserialize(r) {
-    self.chr_bank = r.u8()
+    self.chr_bank = r.u8() % self.chr_banks  # 別の ROM のステートでも範囲内に収める
   }
 }
 

@@ -8,16 +8,17 @@ class MMC1 {
   chr0: Long = 0
   chr1: Long = 0
   prg: Long = 0
+  prg_lo: Long = 0  # $8000- の 16KB 窓が指す PRG ROM 内オフセット
+  prg_hi: Long = 0  # $C000- の 16KB 窓
+  chr_lo: Long = 0  # $0000- の 4KB 窓が指す CHR 内オフセット
+  chr_hi: Long = 0  # $1000- の 4KB 窓
   new(.c) {
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
-    if c.chr_rom.empty() && c.chr_ram.empty() {
-      c.chr_ram = repeat(8 * 1024, 0)
-    }
+    self.chr = cart.chr_store(c)
+    self.chr_writable = c.chr_rom.empty()
     self.prg_banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
-    # ROM より大きいバンク番号は折り返す（上位ビットは実機でも配線されていない）
-    self.prg_mask = c.prg_rom.size() - 1
-    self.chr_mask = c.chr_rom.size() - 1
-    self.has_chr_rom = !c.chr_rom.empty()
+    self.chr_banks = self.chr.size() / 0x1000   # CHR 4KB バンク総数
+    self.remap()
   }
 
   cpu_read(a) {
@@ -26,7 +27,8 @@ class MMC1 {
       return s
     }
     if a >= 0x8000 {
-      return self.c.prg_rom[self.map_prg(a) & self.prg_mask]  # モード依存の変換は map_prg に集約
+      let base = a < 0xC000 ? self.prg_lo : self.prg_hi  # モード依存の変換は remap に集約
+      return self.c.prg_rom[base + (a & 0x3FFF)]
     }
     0
   }
@@ -42,6 +44,7 @@ class MMC1 {
       # bit7 付き write はシフトレジスタのリセット
       self.sr = 0x10
       self.ctrl |= 0x0C  # PRG モードも既定 (mode 3) に戻す
+      self.remap()
       return
     }
     let last = self.sr & 1 != 0            # 番兵 bit が bit0 まで来ていれば今回が 5 回目
@@ -55,19 +58,17 @@ class MMC1 {
         _ => self.prg = self.sr & 0x0F,   # $E000-$FFFF: PRG バンク
       }
       self.sr = 0x10  # 番兵を戻して次の 5 回計数へ
+      self.remap()    # 新しいレジスタ値を窓の割当に反映
     }
   }
 
   ppu_read(a) {
-    let off = self.map_chr(a)
-    if self.has_chr_rom {
-      return self.c.chr_rom[off & self.chr_mask]
-    }
-    self.c.chr_ram[off & 0x1FFF]  # CHR RAM 型は 8KB に丸めて参照
+    self.chr[(a < 0x1000 ? self.chr_lo : self.chr_hi) + (a & 0x0FFF)]
   }
   ppu_write(a, v) {
-    if !self.has_chr_rom {
-      self.c.chr_ram[self.map_chr(a) & 0x1FFF] = v  # CHR RAM 型のみ書き込み可
+    if self.chr_writable {
+      # CHR RAM 型のみ書き込み可
+      self.chr[(a < 0x1000 ? self.chr_lo : self.chr_hi) + (a & 0x0FFF)] = v
     }
   }
 
@@ -101,38 +102,31 @@ class MMC1 {
     self.chr0 = r.u8()
     self.chr1 = r.u8()
     self.prg = r.u8()
+    self.remap()
   }
 
-  # control の bit2-3 (PRG モード) に従い CPU アドレスを ROM オフセットへ変換
-  map_prg(a) {
-    let mode = self.ctrl >> 2 & 3
-    let off = a - 0x8000
+  # control と各バンクレジスタから、PRG (16KB×2) / CHR (4KB×2) 各窓の先頭オフセットを作り直す。
+  # ROM より大きいバンク番号はここで折り返す（上位ビットは実機でも配線されていない）ので、
+  # 読み書きの側はオフセットをそのまま使える
+  remap() {
     let bank = self.prg & 0x0F
-    if mode <= 1 {
-      # 32KB 切替: 偶数バンク始まりで 16KB×2 を連続使用
-      return (bank & 0xFE) * 0x4000 + off
+    # control の bit2-3 (PRG モード) で、2 つの 16KB 窓に映すバンクが決まる
+    let (lo, hi) = match self.ctrl >> 2 & 3 {
+      0 | 1 => (bank & 0xFE, bank | 1),  # 32KB 切替: 偶数バンク始まりで 16KB×2 を連続使用
+      2 => (0, bank),                    # 下位固定 (バンク 0) / 上位切替
+      _ => (bank, self.prg_banks - 1),   # 下位切替 / 上位最終バンク固定
     }
-    if mode == 2 {
-      # 下位固定 / 上位切替
-      if off < 0x4000 {
-        return off  # $8000-: バンク 0 固定
-      }
-      return bank * 0x4000 + (off - 0x4000)
+    self.prg_lo = lo % self.prg_banks * 0x4000
+    self.prg_hi = hi % self.prg_banks * 0x4000
+    # control の bit4 (CHR モード): 4KB × 2 なら chr0/chr1 を独立に選べる。
+    # 8KB なら chr0 の偶数バンク始まりで 4KB×2 を連続使用
+    let (c0, c1) = if self.ctrl & 0x10 != 0 {
+      (self.chr0, self.chr1)
+    } else {
+      (self.chr0 & 0x1E, self.chr0 | 1)
     }
-    # 下位切替 / 上位最終バンク固定
-    if off < 0x4000 {
-      return bank * 0x4000 + off
-    }
-    (self.prg_banks - 1) * 0x4000 + (off - 0x4000)
-  }
-  # control の bit4 (CHR モード) に従い PPU アドレスを変換
-  map_chr(a) {
-    if self.ctrl & 0x10 != 0 {
-      # 4KB × 2: chr0/chr1 を独立に選べる
-      let b = a < 0x1000 ? self.chr0 : self.chr1
-      return b * 0x1000 + (a & 0x0FFF)
-    }
-    (self.chr0 & 0x1E) * 0x1000 + a  # 8KB: 偶数バンク始まりで 4KB×2 を連続使用
+    self.chr_lo = c0 % self.chr_banks * 0x1000
+    self.chr_hi = c1 % self.chr_banks * 0x1000
   }
 }
 

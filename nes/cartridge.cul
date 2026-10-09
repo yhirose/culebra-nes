@@ -88,6 +88,15 @@ fn sram_write(c, a, v) {
   false
 }
 
+# CHR の実体。CHR ROM があればそれ、無ければ 8KB の CHR RAM（未確保ならここで確保する）。
+# どのマッパーも同じ選び方をするので、ここに 1 箇所だけ置く。
+fn chr_store(c) {
+  if c.chr_rom.empty() && c.chr_ram.empty() {
+    c.chr_ram = repeat(8 * 1024, 0)
+  }
+  c.chr_rom.empty() ? c.chr_ram : c.chr_rom
+}
+
 export {
   Cartridge,
   load_ines,
@@ -97,5 +106,6 @@ export {
   ONE_SCREEN_LOW,
   ONE_SCREEN_HIGH,
   sram_read,
-  sram_write
+  sram_write,
+  chr_store
 }

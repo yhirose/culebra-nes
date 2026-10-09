@@ -1,13 +1,12 @@
 # Mapper 2 (UxROM)。docs/14 参照。
 
+import cart from './cartridge.cul'
+
 class UxROM {
   bank: Long = 0  # $8000- 窓に映すバンク番号
   new(.c) {
     self.banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
-    if c.chr_rom.empty() {
-      c.chr_ram = repeat(8 * 1024, 0)  # UxROM は通常 CHR RAM 型
-    }
-    self.chr = c.chr_rom.empty() ? c.chr_ram : c.chr_rom
+    self.chr = cart.chr_store(c)            # UxROM は通常 CHR RAM 型
     self.chr_writable = c.chr_rom.empty()
   }
 
@@ -22,7 +21,7 @@ class UxROM {
   }
   cpu_write(a, v) {
     if a >= 0x8000 {
-      self.bank = v & self.banks - 1  # 書いた値がそのまま PRG バンク番号
+      self.bank = v % self.banks  # 書いた値が PRG バンク番号。ROM より大きい番号は折り返す
     }
   }
   ppu_read(a) {
@@ -48,7 +47,7 @@ class UxROM {
     w.u8(self.bank)
   }
   deserialize(r) {
-    self.bank = r.u8()
+    self.bank = r.u8() % self.banks  # 別の ROM のステートでも範囲内に収める
   }
 }
 

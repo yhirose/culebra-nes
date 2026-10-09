@@ -4,6 +4,7 @@ import cart from '../nes/cartridge.cul'
 import mapper from '../nes/mapper.cul'
 import ctl from '../nes/controller.cul'
 import ppu_mod from '../nes/ppu.cul'
+import ser from '../nes/serialize.cul'
 
 # バンクごとに先頭バイトへバンク番号を書いた合成カートリッジ
 fn make_cart(id, prg_kb, chr_kb) {
@@ -72,19 +73,23 @@ fn mmc1_shift_register() {
   assert_eq(m.cpu_read(0xC000), 14)
 }
 
+# MMC3 は $8000 でレジスタ（とモード）を選び、$8001 に値を書く
+fn mmc3_write(m, select, v) {
+  m.cpu_write(0x8000, select)
+  m.cpu_write(0x8001, v)
+}
+
 @test
 fn mmc3_banks_and_irq() {
   let m = mapper.create(make_cart(4, 64, 16))
-  m.cpu_write(0x8000, 6)
-  m.cpu_write(0x8001, 2)  # R6 = 2
+  mmc3_write(m, 6, 2)  # R6 = 2
   assert_eq(m.cpu_read(0x8000), 2)
   assert_eq(m.cpu_read(0xC000), 6)  # 最後から 2 番目に固定
   assert_eq(m.cpu_read(0xE000), 7)  # 最終バンク
   m.cpu_write(0x8000, 0x46)         # PRG 交換モード
   assert_eq(m.cpu_read(0x8000), 6)
   assert_eq(m.cpu_read(0xC000), 2)
-  m.cpu_write(0x8000, 2)
-  m.cpu_write(0x8001, 9)  # R2 = 9 → $1000
+  mmc3_write(m, 2, 9)  # R2 = 9 → $1000
   assert_eq(m.ppu_read(0x1000), 9)
 
   # IRQ: ラッチ 2 → A12 の立ち上がり 3 回目（リロード + 2 回の減算）で発火
@@ -142,30 +147,181 @@ fn mmc3_counts_every_rendered_scanline(ctrl, want) {
   assert_eq(m.irq_counter, want)
 }
 
-# ROM の大きさを超えるバンク番号は、実機と同じく上位ビットが無視されて折り返す
-# （範囲外を読んで落ちない）
+# ROM の大きさを超えるバンク番号は折り返す（範囲外を読んで落ちない）。実機では上位ビットが
+# 配線されていないので、2 のべきの ROM ではマスクと同じ結果になる。2 のべきでない大きさ
+# （24KB、48KB）でも、範囲内のバンクはそのまま読める。
+
+# (PRG KB, 書くバンク番号, $8000 に見える 8KB バンク)
+@parametrize([
+  (32, 3, 2),  # 16KB × 2: 3 → バンク 1
+  (48, 2, 4),  # 16KB × 3: 範囲内はそのまま
+  (48, 4, 2),  # 4 → バンク 1
+])
+fn uxrom_wraps_prg_bank(prg_kb, bank, want) {
+  let m = mapper.create(make_cart(2, prg_kb, 0))
+  m.cpu_write(0x8000, bank)
+  assert_eq(m.cpu_read(0x8000), want)
+  assert_eq(m.cpu_read(0xC000), prg_kb / 8 - 2)  # 上位は最終バンク固定のまま
+}
+
+# (CHR KB, 書くバンク番号, $0000 に見える 1KB バンク)
+@parametrize([
+  (16, 3, 8),  # 8KB × 2: 3 → バンク 1
+  (24, 1, 8),  # 8KB × 3: 範囲内はそのまま
+  (24, 2, 16),
+  (24, 3, 0),  # 3 → バンク 0
+])
+fn cnrom_wraps_chr_bank(chr_kb, bank, want) {
+  let m = mapper.create(make_cart(3, 32, chr_kb))
+  m.cpu_write(0x8000, bank)
+  assert_eq(m.ppu_read(0x0000), want)
+}
+
+# CHR ROM の無い CNROM は CHR RAM を読み書きする
 @test
-fn out_of_range_banks_wrap() {
-  let cnrom = mapper.create(make_cart(3, 32, 16))  # CHR は 8KB × 2
-  cnrom.cpu_write(0x8000, 3)
-  assert_eq(cnrom.ppu_read(0x0000), 8)  # 3 → 8KB バンク 1 = 1KB バンク 8
+fn cnrom_without_chr_rom_uses_chr_ram() {
+  let m = mapper.create(make_cart(3, 32, 0))
+  m.cpu_write(0x8000, 3)
+  m.ppu_write(0x0010, 0x99)
+  assert_eq(m.ppu_read(0x0010), 0x99)
+}
 
-  let mmc1 = mapper.create(make_cart(1, 32, 8))  # PRG は 16KB × 2、CHR は 4KB × 2
-  mmc1_write(mmc1, 0xE000, 5)
-  assert_eq(mmc1.cpu_read(0x8000), 2)  # 5 → 16KB バンク 1 = 8KB バンク 2
-  assert_eq(mmc1.cpu_read(0xC000), 2)  # 上位は最終バンク固定のまま
-  mmc1_write(mmc1, 0x8000, 0x02)       # 32KB モード
-  assert_eq(mmc1.cpu_read(0xC000), 2)  # 5 → 偶数に丸めて 4 → 折り返して 16KB バンク 0, 1
-  mmc1_write(mmc1, 0x8000, 0x1C)       # CHR 4KB × 2 モード
-  mmc1_write(mmc1, 0xA000, 5)
-  mmc1_write(mmc1, 0xC000, 0x1E)
-  assert_eq(mmc1.ppu_read(0x0000), 4)  # 5 → 4KB バンク 1 = 1KB バンク 4
-  assert_eq(mmc1.ppu_read(0x1000), 0)  # 0x1E → 4KB バンク 0
+# (PRG KB, 書くバンク番号, $8000 に見える 8KB バンク)。電源オン時の PRG モード 3
+@parametrize([
+  (32, 5, 2),  # 16KB × 2: 5 → バンク 1
+  (48, 1, 2),  # 16KB × 3: 範囲内はそのまま
+  (48, 2, 4),
+  (48, 5, 4),  # 5 → バンク 2
+])
+fn mmc1_wraps_prg_bank(prg_kb, bank, want) {
+  let m = mapper.create(make_cart(1, prg_kb, 8))
+  mmc1_write(m, 0xE000, bank)
+  assert_eq(m.cpu_read(0x8000), want)
+  assert_eq(m.cpu_read(0xC000), prg_kb / 8 - 2)  # 上位は最終バンク固定のまま
+}
 
-  let mmc3 = mapper.create(make_cart(4, 64, 32))  # CHR は 1KB × 32
-  mmc3.cpu_write(0x8000, 2)
-  mmc3.cpu_write(0x8001, 0x45)  # R2 = 0x45 → $1000
-  assert_eq(mmc3.ppu_read(0x1000), 5)
+@test
+fn mmc1_wraps_prg_bank_in_32k_mode() {
+  let m = mapper.create(make_cart(1, 32, 8))  # PRG は 16KB × 2
+  mmc1_write(m, 0xE000, 5)
+  mmc1_write(m, 0x8000, 0x02)       # 32KB モード
+  assert_eq(m.cpu_read(0x8000), 0)  # 5 → 偶数に丸めて 4 → 折り返して 16KB バンク 0, 1
+  assert_eq(m.cpu_read(0xC000), 2)
+}
+
+# (CHR KB, control, chr0, chr1, $0000 に見える 1KB バンク, $1000 に見える 1KB バンク)
+@parametrize([
+  (8, 0x1C, 5, 0x1E, 4, 0),  # 4KB × 2 モード: 5 → 4KB バンク 1、0x1E → 0
+  (24, 0x1C, 2, 1, 8, 4),    # 4KB × 6: 範囲内はそのまま
+  (24, 0x1C, 7, 6, 4, 0),    # 7 → 4KB バンク 1、6 → 0
+  (16, 0x0C, 7, 0, 8, 12),   # 8KB モード: 7 → 偶数に丸めて 6 → 4KB バンク 2, 3
+])
+fn mmc1_wraps_chr_bank(chr_kb, ctrl, chr0, chr1, want0, want1) {
+  let m = mapper.create(make_cart(1, 32, chr_kb))
+  mmc1_write(m, 0x8000, ctrl)
+  mmc1_write(m, 0xA000, chr0)
+  mmc1_write(m, 0xC000, chr1)
+  assert_eq(m.ppu_read(0x0000), want0)
+  assert_eq(m.ppu_read(0x1000), want1)
+}
+
+# (PRG KB, R6, $8000 に見える 8KB バンク)
+@parametrize([
+  (64, 0x0A, 2),  # 8KB × 8: 10 → バンク 2
+  (48, 2, 2),     # 8KB × 6: 範囲内はそのまま
+  (48, 7, 1),     # 7 → バンク 1
+])
+fn mmc3_wraps_prg_bank(prg_kb, r6, want) {
+  let m = mapper.create(make_cart(4, prg_kb, 16))
+  mmc3_write(m, 6, r6)
+  assert_eq(m.cpu_read(0x8000), want)
+  assert_eq(m.cpu_read(0xE000), prg_kb / 8 - 1)  # 最終バンク固定のまま
+}
+
+# (CHR KB, R2, $1000 に見える 1KB バンク)
+@parametrize([
+  (32, 0x45, 5),   # 1KB × 32: 0x45 → バンク 5
+  (24, 8, 8),      # 1KB × 24: 範囲内はそのまま
+  (24, 0x45, 21),  # 69 → バンク 21
+])
+fn mmc3_wraps_chr_bank(chr_kb, r2, want) {
+  let m = mapper.create(make_cart(4, 64, chr_kb))
+  mmc3_write(m, 2, r2)
+  assert_eq(m.ppu_read(0x1000), want)
+}
+
+# 2KB 単位の R0 と、CHR 交換モード（R2-R5 が $0000-、R0/R1 が $1000-）も折り返す
+@test
+fn mmc3_wraps_chr_pairs_and_swap_mode() {
+  let m = mapper.create(make_cart(4, 64, 32))  # CHR は 1KB × 32
+  mmc3_write(m, 0, 0x45)                       # R0 = 0x45 → $0000 に 0x44, 0x45
+  assert_eq(m.ppu_read(0x0000), 4)
+  assert_eq(m.ppu_read(0x0400), 5)
+  mmc3_write(m, 0x82, 0x49)  # CHR 交換モードで R2 = 0x49 → $0000
+  assert_eq(m.ppu_read(0x0000), 9)
+  assert_eq(m.ppu_read(0x1000), 4)  # R0 の 2KB ペアは $1000 へ
+  assert_eq(m.ppu_read(0x1400), 5)
+}
+
+# CHR RAM（8KB）型の MMC3 は、読みと書きで同じバンク変換を使う
+@test
+fn mmc3_chr_ram_reads_what_it_wrote() {
+  let m = mapper.create(make_cart(4, 64, 0))
+  mmc3_write(m, 2, 9)  # R2 = 9 → 折り返して 1KB バンク 1 を $1000 へ
+  m.ppu_write(0x1010, 0x77)
+  assert_eq(m.ppu_read(0x1010), 0x77)
+  mmc3_write(m, 3, 1)  # R3 = 1 → 同じバンクを $1400 にも映す
+  assert_eq(m.ppu_read(0x1410), 0x77)
+}
+
+# マッパー from の状態を to に読み込ませる
+fn copy_state(from, to) {
+  let w = ser.StateWriter()
+  from.serialize(w)
+  to.deserialize(ser.StateReader(w.to_string()))
+}
+
+# より大きい ROM で保存したステートを読んでも、バンクはこの ROM の大きさに収まる
+@test
+fn uxrom_state_from_a_larger_rom_wraps() {
+  let big = mapper.create(make_cart(2, 128, 0))
+  big.cpu_write(0x8000, 7)
+  let m = mapper.create(make_cart(2, 32, 0))
+  copy_state(big, m)
+  assert_eq(m.cpu_read(0x8000), 2)  # 7 → 16KB バンク 1 = 8KB バンク 2
+}
+
+@test
+fn cnrom_state_from_a_larger_rom_wraps() {
+  let big = mapper.create(make_cart(3, 32, 32))
+  big.cpu_write(0x8000, 3)
+  let m = mapper.create(make_cart(3, 32, 16))
+  copy_state(big, m)
+  assert_eq(m.ppu_read(0x0000), 8)  # 3 → 8KB バンク 1 = 1KB バンク 8
+}
+
+@test
+fn mmc1_state_from_a_larger_rom_wraps() {
+  let big = mapper.create(make_cart(1, 128, 32))
+  mmc1_write(big, 0xE000, 5)
+  mmc1_write(big, 0x8000, 0x1C)  # CHR 4KB × 2 モード
+  mmc1_write(big, 0xA000, 5)
+  let m = mapper.create(make_cart(1, 32, 8))
+  copy_state(big, m)
+  assert_eq(m.cpu_read(0x8000), 2)  # 5 → 16KB バンク 1 = 8KB バンク 2
+  assert_eq(m.ppu_read(0x0000), 4)  # 5 → 4KB バンク 1 = 1KB バンク 4
+}
+
+@test
+fn mmc3_state_from_a_larger_rom_wraps() {
+  let big = mapper.create(make_cart(4, 128, 64))
+  mmc3_write(big, 6, 13)  # R6 = 13
+  mmc3_write(big, 2, 40)  # R2 = 40
+  let m = mapper.create(make_cart(4, 64, 16))
+  copy_state(big, m)
+  assert_eq(m.cpu_read(0x8000), 5)  # 13 → 8KB バンク 5
+  assert_eq(m.cpu_read(0xE000), 7)  # 最終バンクはこの ROM のもの
+  assert_eq(m.ppu_read(0x1000), 8)  # 40 → 1KB バンク 8
 }
 
 @test

@@ -18,11 +18,9 @@ class MMC3 {
   new(.c) {
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
     self.prg_banks = c.prg_rom.size() / 0x2000
-    if c.chr_rom.empty() && c.chr_ram.empty() {
-      c.chr_ram = repeat(8 * 1024, 0)
-    }
-    self.chr_banks = c.chr_rom.empty() ? 8 : c.chr_rom.size() / 0x0400
-    self.has_chr_rom = !c.chr_rom.empty()
+    self.chr = cart.chr_store(c)
+    self.chr_writable = c.chr_rom.empty()
+    self.chr_banks = self.chr.size() / 0x0400  # CHR 1KB バンク総数
     # 配列の既定値はインスタンス間で共有されないよう作り直す
     self.regs = repeat(8, 0)
     self.prg_slot = [0, 1, 0, 0]
@@ -74,21 +72,15 @@ class MMC3 {
   # CHR 領域 $0000-$1FFF の読み出し。1KB×8 スロットに分割し、
   # chr_slot の割当表でバンク変換してから ROM/RAM を参照する
   ppu_read(a) {
-    let slot = a >> 10 & 7                               # 1KB 単位のスロット番号 ($0000-→0, ..., $1C00-→7)
-    let bank = self.chr_slot[slot] & self.chr_banks - 1  # ROM より大きいバンク番号は折り返す
-    let off = bank * 0x0400 + (a & 0x03FF)               # バンク番号×1KB + バンク内オフセット
-    if self.has_chr_rom {
-      return self.c.chr_rom[off]  # CHR ROM 搭載カート
-    }
-    self.c.chr_ram[off & 0x1FFF]  # CHR RAM 型は 8KB に丸めて参照
+    let slot = a >> 10 & 7                                 # 1KB 単位のスロット番号 ($0000-→0, ..., $1C00-→7)
+    self.chr[self.chr_slot[slot] * 0x0400 + (a & 0x03FF)]  # バンク番号×1KB + バンク内オフセット
   }
   # CHR 領域への書き込み。CHR ROM 搭載カートでは無視し、
   # CHR RAM 型のみ read と同じバンク変換で RAM に書き込む
   ppu_write(a, v) {
-    if !self.has_chr_rom {
+    if self.chr_writable {
       let slot = a >> 10 & 7
-      let off = self.chr_slot[slot] * 0x0400 + (a & 0x03FF)
-      self.c.chr_ram[off & 0x1FFF] = v
+      self.chr[self.chr_slot[slot] * 0x0400 + (a & 0x03FF)] = v
     }
   }
   mirroring() {
@@ -122,6 +114,7 @@ class MMC3 {
   deserialize(r) {
     self.bank_select = r.u8()
     r.bytes_into(self.regs)
+    # 割当表は最後の remap() が作り直すので、ここは形式を保つために読むだけ
     for i in 0..4 {
       self.prg_slot[i] = r.i64()
     }
@@ -135,10 +128,12 @@ class MMC3 {
     self.irq_enable = r.bool()
     self.irq_pend = r.bool()
     self.last_a12 = r.bool()
+    self.remap()  # 別の ROM のステートでも、割当表をこの ROM の大きさで作り直す
   }
 
   # $8000/$8001 で設定された bank_select と regs から、
-  # PRG (8KB×4) / CHR (1KB×8) 各スロットのバンク割当表を作り直す
+  # PRG (8KB×4) / CHR (1KB×8) 各スロットのバンク割当表を作り直す。
+  # ROM より大きいバンク番号はここで折り返すので、読み書きの側は割当表をそのまま使える
   remap() {
     let prg_swap = self.bank_select & 0x40 != 0  # bit6: $8000 と $C000 の割当を交換
     let chr_swap = self.bank_select & 0x80 != 0  # bit7: CHR の前半/後半を交換
@@ -146,14 +141,14 @@ class MMC3 {
     let r = self.regs
     let ps = self.prg_slot
     if !prg_swap {
-      ps[0] = r[6] & self.prg_banks - 1  # $8000-: R6 で可変
-      ps[2] = last - 1                   # $C000-: 最後から 2 番目に固定
+      ps[0] = r[6] % self.prg_banks  # $8000-: R6 で可変
+      ps[2] = last - 1               # $C000-: 最後から 2 番目に固定
     } else {
-      ps[0] = last - 1                   # $8000-: 最後から 2 番目に固定
-      ps[2] = r[6] & self.prg_banks - 1  # $C000-: R6 で可変
+      ps[0] = last - 1               # $8000-: 最後から 2 番目に固定
+      ps[2] = r[6] % self.prg_banks  # $C000-: R6 で可変
     }
-    ps[1] = r[7] & self.prg_banks - 1  # $A000-: R7 で常に可変
-    ps[3] = last                       # $E000-: 常に最終バンク（割込ベクタを保持）
+    ps[1] = r[7] % self.prg_banks  # $A000-: R7 で常に可変
+    ps[3] = last                   # $E000-: 常に最終バンク（割込ベクタを保持）
 
     let cs = self.chr_slot
     if !chr_swap {
@@ -176,6 +171,9 @@ class MMC3 {
       cs[5] = r[0] | 1
       cs[6] = r[1] & 0xFE
       cs[7] = r[1] | 1
+    }
+    for i in 0..8 {
+      cs[i] %= self.chr_banks
     }
   }
   # PPU アドレス線 A12 (bit12) の水準を受け取り、0→1 の立ち上がりで IRQ カウンタを進める。

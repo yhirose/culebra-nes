@@ -7,7 +7,7 @@ class NROM {
     # PRG 16KB のカートは prg_mask で $C000- を $8000- のミラーにする
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
-    self.chr = c.chr_rom.empty() ? c.chr_ram : c.chr_rom
+    self.chr = cart.chr_store(c)
     self.chr_writable = c.chr_rom.empty()
   }
 

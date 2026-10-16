@@ -124,9 +124,9 @@ let DMC_RATE = [
 ]
 
 # 出力サンプルレート（Hz）。take_samples() はモノラル Float をこのレートで返す
+# （set_sample_rate で変えられる）
 let SAMPLE_RATE = 44100
 let CPU_HZ = 1789773
-let CPU_PER_SAMPLE = CPU_HZ / to_float(SAMPLE_RATE)  # ≈ 40.58
 
 # 非線形ミキサの表引き版（mix_sample() と同じ式を前計算しただけなので、値は
 # 常に一致する）。run(n) の高速パスが毎 CPU サイクル呼ぶため、割り算を
@@ -563,6 +563,8 @@ class APU {
   sample_acc: Float = 0.0        # 出力タイミング用の分数アキュムレータ
   mix_acc: Float = 0.0           # 平均化リサンプリング用: 出力の積算
   mix_n: Long = 0                # 平均化リサンプリング用: 積算サンプル数
+  # 1 サンプルあたりの CPU サイクル数（≈ 40.58）。set_sample_rate で変わる
+  cpu_per_sample: Float = CPU_HZ / to_float(SAMPLE_RATE)
 
   # 各チャンネル（run() が let p1 = self.pulse1 と受けたときに型付きで読めるよう、クラスを書いておく）
   pulse1: Pulse
@@ -585,6 +587,11 @@ class APU {
   }
   clear_frame_irq() {
     self.frame_irq = false
+  }
+  # 出力サンプルレートを変える。音声デバイスの時計に合わせて、1 フレームで作る
+  # サンプル数をわずかに増減させるため（nes/audio_out.cul）
+  set_sample_rate(hz) {
+    self.cpu_per_sample = CPU_HZ / to_float(hz)
   }
   # 溜まったサンプルを取り出す（capture_samples が true のときだけ溜まる）
   take_samples() {
@@ -856,8 +863,8 @@ class APU {
       self.mix_acc += self.mix_sample()
       self.mix_n += 1
       self.sample_acc += 1.0
-      if self.sample_acc >= CPU_PER_SAMPLE {
-        self.sample_acc -= CPU_PER_SAMPLE
+      if self.sample_acc >= self.cpu_per_sample {
+        self.sample_acc -= self.cpu_per_sample
         let x = self.mix_acc / self.mix_n
         self.low_pass_prev = self.low_pass_prev * self.low_pass_alpha +
           x * (1.0 - self.low_pass_alpha)
@@ -895,6 +902,7 @@ class APU {
     mut mix_acc = self.mix_acc
     mut mix_n = self.mix_n
     mut sample_acc = self.sample_acc
+    let cpu_per_sample = self.cpu_per_sample
     mut low_pass_prev = self.low_pass_prev
     let low_pass_alpha = self.low_pass_alpha
     mut left = n
@@ -1000,8 +1008,8 @@ class APU {
           mix_acc += PULSE_TABLE[p1o + p2o] + TND_TABLE[to * 2048 + no * 128 + d_out]
           mix_n += 1
           sample_acc += 1.0
-          if sample_acc >= CPU_PER_SAMPLE {
-            sample_acc -= CPU_PER_SAMPLE
+          if sample_acc >= cpu_per_sample {
+            sample_acc -= cpu_per_sample
             let x = mix_acc / mix_n
             low_pass_prev = low_pass_prev * low_pass_alpha + x * (1.0 - low_pass_alpha)
             self.sample_buffer.push(low_pass_prev)
@@ -1075,4 +1083,4 @@ class APU {
   }
 }
 
-export {APU, SAMPLE_RATE}
+export {APU, SAMPLE_RATE, CPU_HZ}

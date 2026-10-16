@@ -4,18 +4,18 @@ import audio_out from '../nes/audio_out.cul'
 
 let RATE = 44100
 let BLOCK = 1024
-let NES_FPS = 60.0988               # 実機（NTSC）のフレームレート
-let FRAME_SAMPLES = RATE / NES_FPS  # 1 フレームぶんのサンプル数（≈ 733.8）
-let FRAME = 734                     # 同じく、端数を切り上げた個数
+let NES_FPS = 60.0988  # 実機（NTSC）のフレームレート
+let FRAME = 734        # 1 フレームぶんのサンプル数（≈ 733.8）を切り上げた個数
 
 # Audio.PCM の代役。block フレームのブロック 2 つを持ち、play(n) で n フレーム鳴らす。
 class FakeStream {
-  new(.block) {
-    self.pending = []  # push 済みで submit 前のサンプル
-    self.buffered = 0  # 受け取って、まだ鳴らしていないフレーム数
-    self.taken = []    # 受け取ったサンプル（順番どおり）
-    self.padded = 0    # 満杯でないブロックを埋めた無音のフレーム数
-    self.starved = 0   # 鳴らすものが無かったフレーム数
+  new(.block, .keep: Bool = false) {
+    self.pending = []    # push 済みで submit 前のサンプル
+    self.buffered = 0    # 受け取って、まだ鳴らしていないフレーム数
+    self.taken = []      # 受け取ったサンプル（順番どおり。keep のときだけ残す）
+    self.padded = 0      # 満杯でないブロックを埋めた無音のフレーム数
+    self.starved = 0     # 鳴らすものが無かったフレーム数
+    self.refuse = false  # true なら次の submit を 1 回だけ断る
   }
   # 2 つのうち 1 つでも鳴らし終えていれば、1 ブロック受け取れる
   needed() {
@@ -27,9 +27,13 @@ class FakeStream {
     took
   }
   submit() {
+    if self.refuse {
+      self.refuse = false
+      return 0
+    }
     let n = self.pending.size()
     return 0 if n == 0 || self.needed() == 0
-    self.taken.extend(self.pending)
+    self.taken.extend(self.pending) if self.keep
     self.padded += self.block - n
     self.buffered += self.block
     self.pending = []
@@ -41,79 +45,165 @@ class FakeStream {
   }
 }
 
-# 画面ループを tick_hz で secs 秒ぶん回し、進めたフレーム数を返す。1 回の tick は
-# main.cul と同じ「1 フレーム進め、遅れていればもう 1 フレーム」。
-fn run_loop(out, stream, tick_hz, secs) {
-  mut frames = 0
-  mut to_play = 0.0
-  mut to_make = 0.0
-  let step_frame = fn () {
-    to_make += FRAME_SAMPLES
-    let n = Math.floor(to_make)
-    to_make -= n
-    out.write(repeat(n, 0.0))
-    frames += 1
+# main.cul の画面ループを、時刻を進めながらなぞる。1 回の tick で 1 フレーム進め、
+# wants_frame が求める間はさらに進める。1 フレームは cost 秒、描画などは overhead 秒
+# かかり、tick の間隔は 1/tick_hz（それより時間がかかれば、かかっただけ）。
+# その間もデバイスは、自分の時計どおりに音を鳴らす。
+class Loop {
+  new(.cost: Float = 0.009, .overhead: Float = 0.003) {
+    let clock = {mut now: 0.0}
+    self.clock = clock
+    self.to_play = 0.0
+    self.to_make = 0.0
+    self.ticks = 0
+    self.frames = 0
+    self.most = 0  # 1 回の tick で進めたフレーム数の最大
+    self.stream = FakeStream(BLOCK)
+    self.out = audio_out.AudioOut(self.stream, BLOCK, RATE, || clock.now)
   }
-  for _ in 0..Math.round(tick_hz * secs) {
-    to_play += RATE / tick_hz  # 前の tick からの間にデバイスが鳴らしたぶん
-    let n = Math.floor(to_play)
-    to_play -= n
-    stream.play(n)
-    out.pump()
-    step_frame()
-    step_frame() if out.behind()
+  elapse(secs) {
+    self.clock.now += secs
+    self.to_play += RATE * secs
+    let n = Math.floor(self.to_play)
+    self.to_play -= n
+    self.stream.play(n)
   }
-  frames
+  step_frame() {
+    self.elapse(self.cost)
+    self.to_make += self.out.rate() / NES_FPS
+    let n = Math.floor(self.to_make)
+    self.to_make -= n
+    self.out.write(repeat(n, 0.0))
+    self.frames += 1
+  }
+  tick(tick_hz) {
+    let t0 = self.clock.now
+    let frames = self.frames
+    self.out.start_tick()
+    self.step_frame()
+    while self.out.wants_frame() {
+      self.step_frame()
+    }
+    self.most = Math.max(self.most, self.frames - frames)
+    self.elapse(self.overhead)
+    self.elapse(Math.max(0.0, t0 + 1.0 / tick_hz - self.clock.now))
+    self.ticks += 1
+  }
+  run(tick_hz, secs) {
+    let end = self.clock.now + secs
+    while self.clock.now < end {
+      self.tick(tick_hz)
+    }
+  }
+  # 鳴り始め（ブロックが溜まるまで）と、作る音の量が落ち着くまでを回してから測る
+  settle(tick_hz) {
+    self.run(tick_hz, 10)
+    self.stream.starved = 0
+    self.ticks = 0
+    self.frames = 0
+    self.since = self.clock.now
+  }
+  # settle の後に進めたフレームの、実時間 1 秒あたりの数（ゲームの速さ）
+  fps() {
+    self.frames / (self.clock.now - self.since)
+  }
 }
 
 @test
 fn hands_over_only_full_blocks_in_order() {
-  let stream = FakeStream(BLOCK)
-  let out = audio_out.AudioOut(stream, BLOCK)
+  let stream = FakeStream(BLOCK, keep: true)
+  let out = audio_out.AudioOut(stream, BLOCK, RATE, || 0.0)
   let total = FRAME * 20
   for i in 0..20 {
+    stream.refuse = i == 5  # 断られたブロックも、失わず順番どおりに渡す
     out.write(iota(i * FRAME, (i + 1) * FRAME))
     stream.play(FRAME)
   }
   assert_eq(stream.padded, 0)
   assert_eq(stream.taken.size() % BLOCK, 0)
-  assert_eq(stream.taken.size() + out.queue.size(), total, 'nothing lost')
+  assert_eq(
+    stream.taken.size() + stream.pending.size() + out.queue.size(),
+    total,
+    'nothing lost',
+  )
   assert_eq(stream.taken, iota(stream.taken.size()))
 }
 
-# tick が実機より遅くても（60fps の上限でも、それを下回っても）、作る音の量は
-# デバイスが消費する量に揃う = エミュレータは実機の速さで進む
-@parametrize([(50.0,), (57.9,), (60.0,)])
-fn follows_the_device_clock(tick_hz) {
-  let stream = FakeStream(BLOCK)
-  let out = audio_out.AudioOut(stream, BLOCK)
-  run_loop(out, stream, tick_hz, 1)  # 鳴り始め（ブロックが溜まるまで）は数えない
-  stream.starved = 0
-  let secs = 10
-  let frames = run_loop(out, stream, tick_hz, secs)
-  assert_eq(stream.starved, 0, 'no gap')
-  assert_eq(stream.padded, 0, 'no padding')
-  assert_close(to_float(frames), NES_FPS * secs, 2.0, 'frames')
+# tick が実機とわずかに違っても（tick を刻む OS の時計と、音声デバイスの時計の
+# ずれ）、作る音の量を増減させて追従する。1 tick に 1 フレームのままで、コマは飛ばない
+@parametrize([(59.9,), (NES_FPS,), (60.3,)])
+fn follows_the_device_clock_by_the_rate(tick_hz) {
+  let l = Loop()
+  l.settle(tick_hz)
+  l.run(tick_hz, 10)
+  assert_eq(l.stream.starved, 0, 'no gap')
+  assert_eq(l.stream.padded, 0, 'no padding')
+  assert_eq(l.frames, l.ticks, 'one frame per tick')
 }
 
-# tick が実機と同じ速さなら、余分なフレームは進めない（コマ飛びしない）
+# tick が実機より大きく遅れ続けても（マシンが重い、など）、余分なフレームで
+# 追いつく。ゲームの速さは実機とほぼ同じ（ずれは作る音の量の増減の範囲）
+@parametrize([(50.0,), (40.0,), (30.0,), (20.0,)])
+fn catches_up_with_extra_frames(tick_hz) {
+  let l = Loop()
+  l.settle(tick_hz)
+  l.run(tick_hz, 10)
+  assert_eq(l.stream.starved, 0, 'no gap')
+  assert_eq(l.stream.padded, 0, 'no padding')
+  assert_close(l.fps(), NES_FPS, NES_FPS * 0.006, 'game speed')
+}
+
+# tick が一度だけ大きく遅れると、ストリームの 2 ブロックを鳴らしきって途切れるが、
+# 余分なフレームですぐに追いつき、その後は途切れない
 @test
-fn one_frame_per_tick_when_in_step() {
-  let stream = FakeStream(BLOCK)
-  let out = audio_out.AudioOut(stream, BLOCK)
-  run_loop(out, stream, NES_FPS, 1)
-  let frames = run_loop(out, stream, NES_FPS, 10)
-  assert_le(frames - Math.round(NES_FPS * 10), 1)
+fn recovers_from_a_stall() {
+  let l = Loop()
+  l.settle(60.0)
+  l.elapse(0.1)
+  l.run(60.0, 0.5)
+  let after = l.stream.starved
+  l.run(60.0, 5)
+  assert_eq(l.stream.starved, after)
+}
+
+# 1 フレームにそれが作る音の長さ以上かかるなら、余分なフレームは進めない
+# （進めても遅れは縮まらず、画面が飛ぶだけ）
+@test
+fn no_extra_frames_that_cannot_catch_up() {
+  let l = Loop(cost: 0.017)
+  l.run(60.0, 2)
+  assert_eq(l.frames, l.ticks)
+}
+
+# 音を作っていない（ターボ中・ヘッドレス）なら、余分なフレームは進めない
+@test
+fn no_extra_frames_without_sound() {
+  let l = Loop()
+  l.out.start_tick()
+  l.out.write([])
+  assert_false(l.out.wants_frame())
+}
+
+# 追いつくのに何フレームもかかるとき（1 フレームが、それが作る音の長さに近い）でも、
+# 1 回の tick で画面を止めるのは 4 フレームまで
+@test
+fn a_tick_runs_at_most_four_frames() {
+  let l = Loop(cost: 0.015)
+  l.settle(60.0)
+  l.elapse(0.1)
+  l.run(60.0, 1)
+  assert_eq(l.most, 4)
 }
 
 # デバイスが音を消費しなくても溜め込まず、フレームを余分に進めもしない
 @test
 fn bounded_when_the_device_stalls() {
   let stream = FakeStream(BLOCK)
-  let out = audio_out.AudioOut(stream, BLOCK)
+  let out = audio_out.AudioOut(stream, BLOCK, RATE, || 0.0)
   for _ in 0..600 {
+    out.start_tick()
     out.write(repeat(FRAME, 0.0))
     assert_le(out.queue.size(), BLOCK * 4)
   }
-  assert_false(out.behind())
+  assert_false(out.wants_frame())
 }

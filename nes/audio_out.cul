@@ -1,51 +1,120 @@
-# 音声出力段。APU が作ったサンプル列を、ホストの音声ストリーム（Audio.PCM）へ渡す。
-# C++ 版の main.cpp では、SDL_QueueAudio と、キューの残量を見るウェイトに当たる。
+# 音声出力段。APU が作ったサンプル列を、ホストの音声ストリーム（Audio.PCM）へ渡し、
+# エミュレータの進み方を音声デバイスの時計に合わせる。C++ 版の main.cpp では、
+# SDL_QueueAudio と、キューの残量を見るウェイトに当たる。
 #
 # ストリームは block フレームのブロックを 2 つ持つ二重バッファで、デバイスが
-# 1 つを鳴らし終えるたびに、次の 1 つを受け取れるようになる。守ることは 2 つ。
+# 1 つを鳴らし終えるたびに、次の 1 つを受け取れるようになる。守ることは 3 つ。
 #
 # 1. 渡すのは満杯のブロックだけ。満杯でないブロックは残りを無音で埋めて
-#    鳴らされるので、「ブツッ」というノイズになる。
-# 2. 音を消費する速さを決めるのは音声デバイスの時計（毎秒 SAMPLE_RATE フレーム）で、
-#    エミュレータがそれより遅いと、渡すブロックが尽きて音が途切れる。C++ 版は
-#    キューの残量でループの速さそのものを決めるが、こちらの tick は Canvas が
-#    60fps を上限に刻むので、実機（約 60.1fps）ぶんの音には必ず足りなくなる。
-#    そこで、手元の残りが 1 ブロックを切ったら behind() で知らせる。フロント
-#    エンドはそのとき 1 フレーム余分に進めて追いつく。
+#    鳴らされるので、「ブツッ」というノイズになる。満たないぶんは手元に残す。
+# 2. 作る音の量を、音声デバイスが消費する量に揃える。フロントエンドは tick を
+#    実機のフレームレートで刻むが、それを測る OS の時計と音声デバイスの時計は
+#    わずかにずれていて、そのずれは溜まっていく。そこで、1 フレームで作る音の量を
+#    最大 ±0.5% 増減させて、手元の残りを目標の量に保つ（dynamic rate control。
+#    RetroArch などのエミュレータと同じ方法）。量を変えるのは APU のリサンプラで、
+#    rate() がその出力レート。音の高さとゲームの速さも同じ割合だけずれるが、
+#    0.5% は聞き分けられない。
+# 3. それでも追いつかない（tick が一度だけ大きく遅れた、マシンが遅くて tick が
+#    遅れ続ける、など）と、ストリームの空きを埋められなくなる。そのときは、同じ
+#    tick でフレームを余分に進めて埋める（wants_frame）。画面はそのぶんコマが飛ぶ。
 
-# 手元に溜めておく上限（ブロック数）。ふだんは 3 ブロック未満に収まる。超えるのは
-# デバイスが止まっているか、tick に上限がなくて作りすぎているとき（ヘッドレス実行）。
+let MAX_SKEW = 0.005      # 音の量を増減させる幅の上限（±0.5%）
+let TARGET_BLOCKS = 1.25  # 手元の残りの目標（ブロック数）
+let BAND_BLOCKS = 0.5     # 残りが目標からこれだけずれたら、増減の幅を使い切る
+let SMOOTHING = 1.0 / 32  # 残りのならし具合（1 フレームごと。約 0.5 秒でならす）
+let MAX_FRAMES = 4        # 1 tick で進めるフレーム数の上限（画面を止めるのは約 67ms まで）
+
+# 手元に溜める上限（ブロック数）。ふつうは 2 ブロック以下に収まる。超えるのは
+# 音声デバイスが音を消費していないときで、古いほうから捨てる。
 let MAX_BLOCKS = 4
 
 class AudioOut {
-  # stream は needed() / push(samples) / submit() を持つもの（Audio.PCM）
-  new(.stream, .block: Long) {
-    self.queue = []  # まだストリームへ渡していないサンプル
+  # stream はモノラルのストリーム（Audio.PCM）で、needed() / push(samples) / submit()
+  # を使う。device_rate はそのサンプルレート。clock() は秒単位の時刻（Time.monotonic）
+  new(.stream, .block: Long, .device_rate: Long, .clock) {
+    self.queue = []                                            # まだストリームへ渡していないサンプル
+    self.level = to_float(self.block)                          # queue の長さのならし値
+    self.block_secs = self.block / to_float(self.device_rate)  # 1 ブロックを鳴らす秒数
+    self.tick_start = self.clock()
+    self.period = 0.0  # 直前の tick の長さ（秒）
+    self.frames = 0    # この tick で進めたフレーム数
+    self.frame_start = self.tick_start
+    self.cost = 0.0  # 直前のフレームを進めるのにかかった秒数
+    self.made = 0    # 直前のフレームが作ったサンプル数
   }
 
-  # できたサンプルを受け取る
+  # tick の頭で呼ぶ。前の tick を待つ間に鳴らし終えたブロックも、ここで埋める
+  start_tick() {
+    let now = self.clock()
+    self.period = now - self.tick_start
+    self.tick_start = now
+    self.frames = 0
+    self.frame_start = now
+    self.pump()
+  }
+
+  # 1 フレームぶんのサンプルを受け取る
   write(samples) {
+    let now = self.clock()
+    self.cost = now - self.frame_start
+    self.frame_start = now
+    self.frames += 1
+    self.made = samples.size()
     self.queue.extend(samples)
     self.pump()
     let n = self.queue.size()
     if n > self.block * MAX_BLOCKS {
       self.queue = self.queue.slice(n - self.block, n)  # 古いほうを捨てる
     }
+    self.level += (self.queue.size() - self.level) * SMOOTHING
   }
 
   # ストリームが受け取れる間、満杯のブロックを渡す
   pump() {
     while self.queue.size() >= self.block && self.stream.needed() > 0 {
-      self.stream.push(self.queue.slice(0, self.block))
-      self.stream.submit()
-      self.queue = self.queue.slice(self.block, self.queue.size())
+      let took = self.stream.push(self.queue)  # 先頭から、ブロックに入るだけ取る
+      self.queue = self.queue.slice(took, self.queue.size())
+      break if self.stream.submit() == 0  # 渡せなかったぶんは、ストリームが持ったまま
     }
   }
 
-  # エミュレータが音声デバイスの時計に遅れているか。次に空くブロックへすぐ渡せる
-  # 1 ブロックが手元に無ければ、遅れている。
-  behind() {
-    self.queue.size() < self.block
+  # 手元のサンプルを捨てる。エミュレーションが飛んだ（ロード・リセット・巻き戻し）とき、
+  # 飛ぶ前の音を、飛んだ後の音の前に鳴らさないため
+  clear() {
+    self.queue = []
+  }
+
+  # APU がサンプルを作るべきレート。手元の残りが目標より少なければ多めに、
+  # 多ければ少なめに作らせる
+  rate() {
+    let target = self.block * TARGET_BLOCKS
+    let short = Math.clamp(
+      (target - self.level) / (self.block * BAND_BLOCKS),
+      -1.0,
+      1.0,
+    )
+    self.device_rate * (1.0 + MAX_SKEW * short)
+  }
+
+  # この tick でもう 1 フレーム進めるべきか。
+  #
+  # ストリームの 2 ブロックのうち 1 つを鳴らし終えると、残りの 1 ブロックを鳴らし
+  # 終えるまで（block_secs）に次の満杯のブロックを渡さないと、音が途切れる。次に
+  # 渡せるのは、手元に満杯のブロックがあれば次の tick の頭、無ければ足りないぶんの
+  # フレームを次の tick で進めた後。いま 1 つ鳴らし終えたとして、それが間に合わない
+  # なら（ストリームに空きがあるのに渡せないときも）、もう 1 フレーム進める。
+  # ただし、1 フレームを、それが作る音の長さより速く進められるときだけ（音を
+  # 作っていなければ進めない）。そうでなければ、遅れは縮まらず画面が飛ぶだけ。
+  wants_frame() {
+    let made_secs = self.made / to_float(self.device_rate)
+    return false if self.frames >= MAX_FRAMES || self.cost >= made_secs
+    let n = self.queue.size()
+    let frames_short = n >= self.block
+      ? 0
+      : Math.ceil((self.block - n) / to_float(self.made))
+    let wait = Math.max(0.0, self.period - (self.clock() - self.tick_start))  # 次の tick の頭まで
+    let refill = wait + frames_short * self.cost                              # 次のブロックを渡せるまでの秒数
+    self.stream.needed() > 0 || refill > self.block_secs
   }
 }
 

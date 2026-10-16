@@ -13,6 +13,10 @@ import ser from './serialize.cul'
 let WIDTH = 256
 let HEIGHT = 240
 
+# 1 秒あたりのフレーム数（NTSC）。1 フレームは CPU 29780.5 サイクル
+# （PPU の 341 ドット × 262 ライン ÷ 3。奇数フレームは 1 ドット短い）
+let FRAME_RATE = apu_mod.CPU_HZ / 29780.5  # ≈ 60.0988
+
 # セーブステートの識別子
 let MAGIC = 0x53454E4D  # 'MNES'
 let VERSION = 1
@@ -176,4 +180,4 @@ class System {
   }
 }
 
-export {System, WIDTH, HEIGHT}
+export {System, WIDTH, HEIGHT, FRAME_RATE}

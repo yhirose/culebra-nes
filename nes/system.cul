@@ -48,24 +48,28 @@ class System {
     self.cpu.reset()
   }
 
-  # 1 フレーム分（VBlank まで）進める
+  # 1 フレーム分（VBlank まで）進める。
+  #
+  # C++ 版は 1 命令ごとに PPU と APU をそのサイクル数だけ進め、IRQ 線と
+  # フレームの完成を確かめる。こちらは PPU と APU を、CPU が触るとき（Bus の
+  # レジスタアクセス）と、出来事が起きうるサイクル（bus.deadline）を越えた
+  # ときにまとめて進める（catch-up。nes/bus.cul 参照）。IRQ 線は deadline の
+  # 間は変わらないので、毎命令は bus.irq_line を見るだけでよい。
   run_frame() {
     let cpu = self.cpu
     let ppu = self.ppu
-    let apu = self.apu
-    let mapper = self.mapper
-    while true {
-      let c = cpu.step()
-      ppu.run(c * 3)  # PPU は CPU の 3 倍速
-      apu.run(c)
-      if apu.irq_pending() {
-        cpu.trigger_irq()
+    let bus = self.bus
+    bus.catch_up()  # ロードやリセットの後でも、いまの状態から deadline を求め直す
+    mut done = false
+    while !done {
+      let now = bus.now + cpu.step()
+      bus.now = now
+      if now >= bus.deadline {
+        bus.catch_up()
+        done = ppu.frame_ready()
       }
-      if mapper.irq_pending() {
+      if bus.irq_line {
         cpu.trigger_irq()  # IRQ 線は上がったまま。ゲームが $E000 に書いて応答するまで下ろさない
-      }
-      if ppu.frame_ready() {
-        break
       }
     }
   }

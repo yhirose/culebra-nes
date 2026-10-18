@@ -3,6 +3,7 @@
 import cart from './cartridge.cul'
 
 class MMC3 {
+  irq_on_a12: Bool = true  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
   bank_select: Long = 0
   regs = [0, 0, 0, 0, 0, 0, 0, 0]
   prg_slot = [0, 1, 0, 0]
@@ -28,16 +29,13 @@ class MMC3 {
     self.remap()  # 電源投入時から $E000 は最終バンク固定（リセットベクタをここから読む）
   }
 
+  # 命令の読み出しはほとんど PRG ROM なので、先に判定する
   cpu_read(a) {
-    let s = cart.sram_read(self.c, a)
-    if s != nil {
-      return s
+    if a >= 0x8000 {
+      let bank = self.prg_slot[a - 0x8000 >> 13]
+      return self.c.prg_rom[bank * 0x2000 + (a & 0x1FFF)]
     }
-    if a < 0x8000 {
-      return 0
-    }
-    let bank = self.prg_slot[a - 0x8000 >> 13]
-    self.c.prg_rom[bank * 0x2000 + (a & 0x1FFF)]
+    cart.sram_read(self.c, a) ?? 0
   }
   cpu_write(a, v) {
     if cart.sram_write(self.c, a, v) {

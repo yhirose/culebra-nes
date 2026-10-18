@@ -1,0 +1,181 @@
+# catch-up（System.run_frame が PPU / APU を必要なときにまとめて進める。nes/bus.cul 参照）が、
+# C++ 版と同じく 1 命令ごとに PPU / APU を進めた場合と、毎フレーム同じ状態・同じ音になること
+
+import roms from './roms.cul'
+import system from '../nes/system.cul'
+
+# C++ 版の System::run_frame と同じ進め方。bus.now を進めないので、Bus の catch-up は働かない
+fn step_frame_per_instruction(sys) {
+  let cpu = sys.cpu
+  let ppu = sys.ppu
+  let apu = sys.apu
+  let mapper = sys.mapper
+  while true {
+    let c = cpu.step()
+    ppu.run(c * 3)
+    apu.run(c)
+    if apu.irq_pending() {
+      cpu.trigger_irq()
+    }
+    if mapper.irq_pending() {
+      cpu.trigger_irq()
+    }
+    if ppu.frame_ready() {
+      break
+    }
+  }
+}
+
+fn assert_same_frames(path, frames) {
+  let fast = system.System(path)
+  let slow = system.System(path)
+  fast.apu.capture_samples = true
+  slow.apu.capture_samples = true
+  for f in 0..frames {
+    fast.run_frame()
+    step_frame_per_instruction(slow)
+    assert_eq(
+      fast.save_state_to_string(),
+      slow.save_state_to_string(),
+      "frame {f} state",
+    )
+    assert_eq(fast.take_audio(), slow.take_audio(), "frame {f} audio")
+  }
+  fast
+}
+
+# spritecans = NROM で BGM あり、1-clocking = MMC3 の IRQ、official_only = MMC1、
+# 01.basics = sprite 0 hit を待つループ（$2002 の読み出し）
+@parametrize([
+  ('spritecans.nes', 15),
+  ('1-clocking.nes', 25),
+  ('official_only.nes', 15),
+  ('01.basics.nes', 15),
+])
+fn catch_up_matches_per_instruction(name, frames) {
+  assert_same_frames(roms.rom(name), frames)
+}
+
+# フレームカウンタの IRQ と DMC の IRQ を鳴らし続ける小さな NROM。IRQ のたびに
+# メインループのカウンタ（$10）を $12 に写すので、IRQ を受けた命令が 1 つでも
+# ずれると RAM が変わる。
+#   $8000 reset: フレーム IRQ 有効（4-step）、DMC を IRQ 付き・最速・17 バイトで開始
+#   $801E loop:  INC $10 / JMP loop
+#   $8023 irq:   IRQ 回数 $11、DMC の IRQ なら回数 $13 と DMC の再開、$10 → $12
+let APU_IRQ_PROGRAM = [
+  0x78,              # $8000 SEI
+  0xA2, 0xFF,        # $8001 LDX #$FF
+  0x9A,              # $8003 TXS
+  0xA9, 0x00,        # $8004 LDA #$00
+  0x8D, 0x17, 0x40,  # $8006 STA $4017  4-step・フレーム IRQ 有効
+  0xA9, 0x8F,        # $8009 LDA #$8F
+  0x8D, 0x10, 0x40,  # $800B STA $4010  DMC: IRQ 有効・ループなし・周期 54
+  0xA9, 0x00,        # $800E LDA #$00
+  0x8D, 0x12, 0x40,  # $8010 STA $4012  サンプルは $C000 から
+  0xA9, 0x01,        # $8013 LDA #$01
+  0x8D, 0x13, 0x40,  # $8015 STA $4013  17 バイト
+  0xA9, 0x10,        # $8018 LDA #$10
+  0x8D, 0x15, 0x40,  # $801A STA $4015  DMC 開始
+  0x58,              # $801D CLI
+  0xE6, 0x10,        # $801E INC $10
+  0x4C, 0x1E, 0x80,  # $8020 JMP $801E
+  0xE6, 0x11,        # $8023 INC $11
+  0xAD, 0x15, 0x40,  # $8025 LDA $4015  フレーム IRQ はこれで下りる
+  0x29, 0x80,        # $8028 AND #$80
+  0xF0, 0x07,        # $802A BEQ $8033
+  0xE6, 0x13,        # $802C INC $13
+  0xA9, 0x10,        # $802E LDA #$10
+  0x8D, 0x15, 0x40,  # $8030 STA $4015  DMC の IRQ を下ろして再開
+  0xA5, 0x10,        # $8033 LDA $10
+  0x85, 0x12,        # $8035 STA $12
+  0x40,              # $8037 RTI
+  0x40,              # $8038 RTI（NMI。使わない）
+]
+
+# program を PRG 32KB の offset から置き、ベクタ（NMI / RESET / IRQ）を書いた
+# iNES ファイルを作る。CHR は RAM。flags6 の上位 4bit がマッパー番号
+fn write_rom(path, flags6, offset, program, vectors) {
+  let prg = repeat(0x8000, 0xEA)
+  for i, b in program.enumerate() {
+    prg[offset + i] = b
+  }
+  for i, v in vectors.enumerate() {
+    prg[0x7FFA + i * 2] = v & 0xFF
+    prg[0x7FFB + i * 2] = v >> 8
+  }
+  let header = [0x4E, 0x45, 0x53, 0x1A, 2, 0, flags6, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  FS.write(path, String.from_bytes(header + prg))
+}
+
+@test
+fn catch_up_matches_per_instruction_with_apu_irqs() {
+  let dir = FS.mkdtemp('nes-irq')
+  defer {
+    FS.remove(dir, recursive: true)
+  }
+  let path = FS.join(dir, 'apu_irq.nes')
+  write_rom(path, 0x00, 0, APU_IRQ_PROGRAM, [0x8038, 0x8000, 0x8023])
+  let sys = assert_same_frames(path, 10)
+  let ram = sys.bus.ram
+  assert_gt(ram[0x13], 20, 'DMC IRQ の回数')
+  assert_gt(ram[0x11] - ram[0x13], 5, 'フレーム IRQ の回数')
+}
+
+# 描画中の MMC3 の IRQ を 8 ラインごとに鳴らす。A12 が立ち上がるのは、スプライトを
+# $1000 に置けば描画する走査線ごとの dot 257、背景を $1000 に置けば dot 321。
+# poke なら、メインループは何もしないマッパーのレジスタ（$A001）に書き続けるので、
+# catch-up の deadline が走査線のいろいろな位置で求め直される。poke でなければ
+# 求め直すのは IRQ ハンドラと deadline だけになる。IRQ のたびにメインループの
+# カウンタ（$10）を $12 に写す。コードは最終バンク（$E000-）に置く。
+#   $E000 reset: フレーム IRQ を止め、PPUCTRL = ctrl、描画 ON、IRQ ラッチ 7 で IRQ 有効
+#   $E01F loop:  INC $10 / STA $A001（poke でなければ NOP 3 つ）/ JMP loop
+#   $E027 irq:   IRQ 回数 $11、$E000 で応答して $E001 で再び有効に、$10 → $12
+fn mmc3_irq_program(ctrl, poke) {
+  let a001 = poke ? [0x8D, 0x01, 0xA0] : [0xEA, 0xEA, 0xEA]
+  [
+    0x78,              # $E000 SEI
+    0xA2, 0xFF,        # $E001 LDX #$FF
+    0x9A,              # $E003 TXS
+    0xA9, 0x40,        # $E004 LDA #$40
+    0x8D, 0x17, 0x40,  # $E006 STA $4017  フレーム IRQ を止める（電源投入時は有効）
+    0xA9, ctrl,        # $E009 LDA #ctrl
+    0x8D, 0x00, 0x20,  # $E00B STA $2000  パターンテーブルの選択、NMI なし
+    0xA9, 0x1E,        # $E00E LDA #$1E
+    0x8D, 0x01, 0x20,  # $E010 STA $2001  背景・スプライトとも表示
+    0xA9, 0x07,        # $E013 LDA #$07
+    0x8D, 0x00, 0xC0,  # $E015 STA $C000  IRQ ラッチ
+    0x8D, 0x01, 0xC0,  # $E018 STA $C001  次の立ち上がりでリロード
+    0x8D, 0x01, 0xE0,  # $E01B STA $E001  IRQ 有効
+    0x58,              # $E01E CLI
+    0xE6, 0x10,        # $E01F INC $10
+    ...a001,           # $E021 STA $A001  PRG RAM プロテクト（このマッパーでは何もしない）
+    0x4C, 0x1F, 0xE0,  # $E024 JMP $E01F
+    0xE6, 0x11,        # $E027 INC $11
+    0x8D, 0x00, 0xE0,  # $E029 STA $E000  応答（IRQ 線を下ろす）
+    0x8D, 0x01, 0xE0,  # $E02C STA $E001
+    0xA5, 0x10,        # $E02F LDA $10
+    0x85, 0x12,        # $E031 STA $12
+    0x40,              # $E033 RTI
+    0x40,              # $E034 RTI（NMI。使わない）
+  ]
+}
+
+# ctrl = $08 はスプライトを $1000 に置く（dot 257 で立ち上がる）、$10 は背景を
+# $1000 に置く（dot 321 で立ち上がる）
+@parametrize([(0x08, true), (0x10, true), (0x08, false), (0x10, false)])
+fn catch_up_matches_per_instruction_with_mmc3_irqs(ctrl, poke) {
+  let dir = FS.mkdtemp('nes-irq')
+  defer {
+    FS.remove(dir, recursive: true)
+  }
+  let path = FS.join(dir, 'mmc3_irq.nes')
+  write_rom(
+    path,
+    0x40,
+    0x6000,
+    mmc3_irq_program(ctrl, poke),
+    [0xE034, 0xE000, 0xE027],
+  )
+  let sys = assert_same_frames(path, 5)
+  assert_gt(sys.bus.ram[0x11], 100, 'MMC3 の IRQ の回数')
+}

@@ -164,91 +164,92 @@ class CPU {
   last_trace = nil
 
   new(.bus) {
-    # 表の名前を、この CPU に束縛した関数へ引き当てる
+    # 表の名前を、この CPU に束縛したメソッドへ引き当てる（self.LDA のように括弧を付けずに
+    # 読むと、self を束縛したメソッドが値として得られる。ラムダで包むより呼び出しが 1 段少ない）
     let ops = {
-      LDA: |o| self.LDA(o),
-      LDX: |o| self.LDX(o),
-      LDY: |o| self.LDY(o),
-      STA: |o| self.STA(o),
-      STX: |o| self.STX(o),
-      STY: |o| self.STY(o),
-      TAX: |o| self.TAX(o),
-      TAY: |o| self.TAY(o),
-      TXA: |o| self.TXA(o),
-      TYA: |o| self.TYA(o),
-      TSX: |o| self.TSX(o),
-      TXS: |o| self.TXS(o),
-      ADC: |o| self.ADC(o),
-      SBC: |o| self.SBC(o),
-      AND: |o| self.AND(o),
-      ORA: |o| self.ORA(o),
-      EOR: |o| self.EOR(o),
-      CMP: |o| self.CMP(o),
-      CPX: |o| self.CPX(o),
-      CPY: |o| self.CPY(o),
-      ASL: |o| self.ASL(o),
-      LSR: |o| self.LSR(o),
-      ROL: |o| self.ROL(o),
-      ROR: |o| self.ROR(o),
-      ASL_A: |o| self.ASL_A(o),
-      LSR_A: |o| self.LSR_A(o),
-      ROL_A: |o| self.ROL_A(o),
-      ROR_A: |o| self.ROR_A(o),
-      INC: |o| self.INC(o),
-      DEC: |o| self.DEC(o),
-      INX: |o| self.INX(o),
-      INY: |o| self.INY(o),
-      DEX: |o| self.DEX(o),
-      DEY: |o| self.DEY(o),
-      BCC: |o| self.BCC(o),
-      BCS: |o| self.BCS(o),
-      BEQ: |o| self.BEQ(o),
-      BNE: |o| self.BNE(o),
-      BMI: |o| self.BMI(o),
-      BPL: |o| self.BPL(o),
-      BVC: |o| self.BVC(o),
-      BVS: |o| self.BVS(o),
-      JMP: |o| self.JMP(o),
-      JSR: |o| self.JSR(o),
-      RTS: |o| self.RTS(o),
-      RTI: |o| self.RTI(o),
-      PHA: |o| self.PHA(o),
-      PHP: |o| self.PHP(o),
-      PLA: |o| self.PLA(o),
-      PLP: |o| self.PLP(o),
-      CLC: |o| self.CLC(o),
-      SEC: |o| self.SEC(o),
-      CLI: |o| self.CLI(o),
-      SEI: |o| self.SEI(o),
-      CLV: |o| self.CLV(o),
-      CLD: |o| self.CLD(o),
-      SED: |o| self.SED(o),
-      BIT: |o| self.BIT(o),
-      BRK: |o| self.BRK(o),
-      NOP: |o| self.NOP(o),
-      LAX: |o| self.LAX(o),
-      SAX: |o| self.SAX(o),
-      DCP: |o| self.DCP(o),
-      ISB: |o| self.ISB(o),
-      SLO: |o| self.SLO(o),
-      RLA: |o| self.RLA(o),
-      SRE: |o| self.SRE(o),
-      RRA: |o| self.RRA(o),
-      XXX: |o| self.XXX(o),
+      LDA: self.LDA,
+      LDX: self.LDX,
+      LDY: self.LDY,
+      STA: self.STA,
+      STX: self.STX,
+      STY: self.STY,
+      TAX: self.TAX,
+      TAY: self.TAY,
+      TXA: self.TXA,
+      TYA: self.TYA,
+      TSX: self.TSX,
+      TXS: self.TXS,
+      ADC: self.ADC,
+      SBC: self.SBC,
+      AND: self.AND,
+      ORA: self.ORA,
+      EOR: self.EOR,
+      CMP: self.CMP,
+      CPX: self.CPX,
+      CPY: self.CPY,
+      ASL: self.ASL,
+      LSR: self.LSR,
+      ROL: self.ROL,
+      ROR: self.ROR,
+      ASL_A: self.ASL_A,
+      LSR_A: self.LSR_A,
+      ROL_A: self.ROL_A,
+      ROR_A: self.ROR_A,
+      INC: self.INC,
+      DEC: self.DEC,
+      INX: self.INX,
+      INY: self.INY,
+      DEX: self.DEX,
+      DEY: self.DEY,
+      BCC: self.BCC,
+      BCS: self.BCS,
+      BEQ: self.BEQ,
+      BNE: self.BNE,
+      BMI: self.BMI,
+      BPL: self.BPL,
+      BVC: self.BVC,
+      BVS: self.BVS,
+      JMP: self.JMP,
+      JSR: self.JSR,
+      RTS: self.RTS,
+      RTI: self.RTI,
+      PHA: self.PHA,
+      PHP: self.PHP,
+      PLA: self.PLA,
+      PLP: self.PLP,
+      CLC: self.CLC,
+      SEC: self.SEC,
+      CLI: self.CLI,
+      SEI: self.SEI,
+      CLV: self.CLV,
+      CLD: self.CLD,
+      SED: self.SED,
+      BIT: self.BIT,
+      BRK: self.BRK,
+      NOP: self.NOP,
+      LAX: self.LAX,
+      SAX: self.SAX,
+      DCP: self.DCP,
+      ISB: self.ISB,
+      SLO: self.SLO,
+      RLA: self.RLA,
+      SRE: self.SRE,
+      RRA: self.RRA,
+      XXX: self.XXX,
     }
     let ams = {
-      imm: || self.am_imm(),
-      zp: || self.am_zp(),
-      zpx: || self.am_zpx(),
-      zpy: || self.am_zpy(),
-      abs: || self.am_abs(),
-      abx: || self.am_abx(),
-      aby: || self.am_aby(),
-      ind: || self.am_ind(),
-      izx: || self.am_izx(),
-      izy: || self.am_izy(),
-      rel: || self.am_rel(),
-      imp: || self.am_imp(),
+      imm: self.am_imm,
+      zp: self.am_zp,
+      zpx: self.am_zpx,
+      zpy: self.am_zpy,
+      abs: self.am_abs,
+      abx: self.am_abx,
+      aby: self.am_aby,
+      ind: self.am_ind,
+      izx: self.am_izx,
+      izy: self.am_izy,
+      rel: self.am_rel,
+      imp: self.am_imp,
     }
     self.op_fn = OP_TABLE.map(|(f, _, _, _)| ops[f])
     self.op_am = OP_TABLE.map(|(_, am, _, _)| ams[am])
@@ -257,29 +258,26 @@ class CPU {
   }
 
   # ===== バス操作 =====
-  rd(a) {
-    self.bus.read(a)
-  }
-  wr(a, v) {
-    self.bus.write(a, v)
-  }
+  # メモリの読み書きは self.bus.read / self.bus.write を直接呼ぶ（C++ 版の rd / wr）。
+  # 1 命令で何度も通る道なので、包むメソッドを挟まない（Culebra では呼び出し
+  # 1 段ごとに約 10ns かかる）
   rd16(a) {
-    self.rd(a) | self.rd(a + 1 & 0xFFFF) << 8
+    self.bus.read(a) | self.bus.read(a + 1 & 0xFFFF) << 8
   }
   # 上位バイトの読み出しでページを跨がない（6502 のバグ再現、am_ind で使用）
   rd16_bug(a) {
     let a2 = a & 0xFF00 | a + 1 & 0xFF
-    self.rd(a) | self.rd(a2) << 8
+    self.bus.read(a) | self.bus.read(a2) << 8
   }
   # ===== スタック操作 =====
   # スタックは $0100〜$01FF の 256 バイト。S は下位 8 bit のオフセット。
   push(v) {
-    self.wr(0x0100 | self.s, v)
+    self.bus.write(0x0100 | self.s, v)
     self.s = self.s - 1 & 0xFF
   }
   pop() {
     self.s = self.s + 1 & 0xFF
-    self.rd(0x0100 | self.s)
+    self.bus.read(0x0100 | self.s)
   }
   push16(v) {
     self.push(v >> 8)    # 上位バイトを先に push（アドレスが大きい方）
@@ -301,7 +299,7 @@ class CPU {
     self.p = self.p & 0x7D | (v == 0 ? FZ : 0) | v & 0x80
   }
   fetch() {
-    let v = self.rd(self.pc)
+    let v = self.bus.read(self.pc)
     self.pc = self.pc + 1 & 0xFFFF
     v
   }
@@ -430,11 +428,11 @@ class CPU {
   }
   am_izx() {
     let z = self.fetch() + self.x & 0xFF
-    self.rd(z) | self.rd(z + 1 & 0xFF) << 8
+    self.bus.read(z) | self.bus.read(z + 1 & 0xFF) << 8
   }
   am_izy() {
     let z = self.fetch()
-    let base = self.rd(z) | self.rd(z + 1 & 0xFF) << 8
+    let base = self.bus.read(z) | self.bus.read(z + 1 & 0xFF) << 8
     let o = base + self.y & 0xFFFF
     self.crossed = base & 0xFF00 != o & 0xFF00
     o
@@ -450,25 +448,25 @@ class CPU {
 
   # ===== 命令 =====
   LDA(o) {
-    self.a = self.rd(o)
+    self.a = self.bus.read(o)
     self.set_zn(self.a)
   }
   LDX(o) {
-    self.x = self.rd(o)
+    self.x = self.bus.read(o)
     self.set_zn(self.x)
   }
   LDY(o) {
-    self.y = self.rd(o)
+    self.y = self.bus.read(o)
     self.set_zn(self.y)
   }
   STA(o) {
-    self.wr(o, self.a)
+    self.bus.write(o, self.a)
   }
   STX(o) {
-    self.wr(o, self.x)
+    self.bus.write(o, self.x)
   }
   STY(o) {
-    self.wr(o, self.y)
+    self.bus.write(o, self.y)
   }
   TAX(o) {
     self.x = self.a
@@ -503,14 +501,14 @@ class CPU {
     self.set_zn(self.a)
   }
   ADC(o) {
-    self.add_with_carry(self.rd(o))
+    self.add_with_carry(self.bus.read(o))
   }
   SBC(o) {
-    self.add_with_carry(~self.rd(o) & 0xFF)  # ADC との違いはここだけ（M をビット反転）
+    self.add_with_carry(~self.bus.read(o) & 0xFF)  # ADC との違いはここだけ（M をビット反転）
   }
 
   cmp_impl(reg, o) {
-    let m = self.rd(o)
+    let m = self.bus.read(o)
     self.set_flag(FC, reg >= m)
     self.set_zn(reg - m & 0xFF)
   }
@@ -525,15 +523,15 @@ class CPU {
   }
 
   AND(o) {
-    self.a &= self.rd(o)
+    self.a &= self.bus.read(o)
     self.set_zn(self.a)
   }
   ORA(o) {
-    self.a |= self.rd(o)
+    self.a |= self.bus.read(o)
     self.set_zn(self.a)
   }
   EOR(o) {
-    self.a ^= self.rd(o)
+    self.a ^= self.bus.read(o)
     self.set_zn(self.a)
   }
 
@@ -547,10 +545,10 @@ class CPU {
   # 非公式の組み合わせ命令（SLO/SRE/RLA/RRA）は返り値を A と合成してから
   # set_zn する。
   asl_impl(o) {
-    mut v = self.rd(o)
+    mut v = self.bus.read(o)
     self.set_flag(FC, v & 0x80 != 0)
     v = v << 1 & 0xFF
-    self.wr(o, v)
+    self.bus.write(o, v)
     v
   }
   ASL(o) {
@@ -562,10 +560,10 @@ class CPU {
     self.set_zn(self.a)
   }
   lsr_impl(o) {
-    mut v = self.rd(o)
+    mut v = self.bus.read(o)
     self.set_flag(FC, v & 1 != 0)
     v >>= 1
-    self.wr(o, v)
+    self.bus.write(o, v)
     v
   }
   LSR(o) {
@@ -578,11 +576,11 @@ class CPU {
     self.set_zn(self.a)
   }
   rol_impl(o) {
-    mut v = self.rd(o)
+    mut v = self.bus.read(o)
     let c = self.p & FC
     self.set_flag(FC, v & 0x80 != 0)
     v = (v << 1 | c) & 0xFF
-    self.wr(o, v)
+    self.bus.write(o, v)
     v
   }
   ROL(o) {
@@ -595,11 +593,11 @@ class CPU {
     self.set_zn(self.a)
   }
   ror_impl(o) {
-    mut v = self.rd(o)
+    mut v = self.bus.read(o)
     let c = self.p & FC
     self.set_flag(FC, v & 1 != 0)
     v = v >> 1 | c << 7
-    self.wr(o, v)
+    self.bus.write(o, v)
     v
   }
   ROR(o) {
@@ -607,13 +605,13 @@ class CPU {
   }
 
   INC(o) {
-    let v = self.rd(o) + 1 & 0xFF
-    self.wr(o, v)
+    let v = self.bus.read(o) + 1 & 0xFF
+    self.bus.write(o, v)
     self.set_zn(v)
   }
   DEC(o) {
-    let v = self.rd(o) - 1 & 0xFF
-    self.wr(o, v)
+    let v = self.bus.read(o) - 1 & 0xFF
+    self.bus.write(o, v)
     self.set_zn(v)
   }
   INX(o) {
@@ -722,7 +720,7 @@ class CPU {
   }
 
   BIT(o) {
-    let m = self.rd(o)
+    let m = self.bus.read(o)
     self.set_flag(FZ, self.a & m == 0)
     self.set_flag(FV, m & 0x40 != 0)
     self.set_flag(FN, m & 0x80 != 0)
@@ -740,25 +738,25 @@ class CPU {
 
   # LAX = LDA + LDX（同時に A と X に読む）
   LAX(o) {
-    self.a = self.rd(o)
+    self.a = self.bus.read(o)
     self.x = self.a
     self.set_zn(self.a)
   }
   # SAX = store (A & X)
   SAX(o) {
-    self.wr(o, self.a & self.x)
+    self.bus.write(o, self.a & self.x)
   }
   # DCP = DEC + CMP
   DCP(o) {
-    let v = self.rd(o) - 1 & 0xFF
-    self.wr(o, v)
+    let v = self.bus.read(o) - 1 & 0xFF
+    self.bus.write(o, v)
     self.set_flag(FC, self.a >= v)
     self.set_zn(self.a - v & 0xFF)
   }
   # ISB = INC + SBC
   ISB(o) {
-    let v = self.rd(o) + 1 & 0xFF
-    self.wr(o, v)
+    let v = self.bus.read(o) + 1 & 0xFF
+    self.bus.write(o, v)
     self.add_with_carry(~v & 0xFF)
   }
   # SLO = ASL + ORA

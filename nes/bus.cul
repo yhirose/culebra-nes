@@ -1,4 +1,21 @@
 # CPU 側のシステムバス（$0000-$FFFF）。docs/03 参照。
+#
+# PPU と APU の進め方（catch-up）もここで受け持つ。C++ 版は 1 命令ごとに
+# PPU と APU をそのサイクル数だけ進めるが、Culebra では PPU.run / APU.run の
+# 1 回の呼び出しに準備（フィールドの読み書き）のコストがかかり、1 フレーム
+# 約 1 万命令ぶん呼ぶとそれが支配的になる。そこで、CPU が実行したサイクルを
+# 溜めておき、PPU / APU を進めるのは次のときだけにする。
+#
+# 1. CPU が PPU / APU の状態を見る・変える直前（レジスタの読み書き、OAM DMA、
+#    マッパーへの書き込み）。それまでに溜めた（= 直前の命令までの）サイクルを
+#    進めてからアクセスするので、C++ 版と同じ状態が見える。
+# 2. CPU に知らせる出来事（NMI・IRQ・フレームの完成）が起きうるサイクル
+#    （deadline）を、命令の実行で越えたとき。System.run_frame が見る。
+#
+# PPU.run(a) と PPU.run(b) を続けて呼ぶのは PPU.run(a + b) と同じ結果になる
+# （APU も同じ）ので、進める回数を減らしても結果は C++ 版と変わらない。
+# 進めるのが早すぎるぶんには何も変わらないので、deadline は「起きるかも
+# しれない」サイクルにしてある。
 
 class Bus {
   cpu = nil
@@ -6,8 +23,18 @@ class Bus {
   apu = nil
   pad1 = nil
   pad2 = nil
+
+  # ---- catch-up の状態（サイクルは CPU サイクル）----
+  now: Long = 0           # CPU が実行し終えたサイクル（System.run_frame だけが進める）
+  ppu_at: Long = 0        # PPU をどこまで進めたか
+  apu_at: Long = 0        # APU をどこまで進めたか
+  deadline: Long = 0      # now がここに達したら、PPU と APU を進めて出来事を確かめる
+  irq_line: Bool = false  # APU かマッパーの IRQ 線が上がっているか
+  a12_irq: Bool = false   # マッパーが PPU の A12 で IRQ を数えるか（MMC3）
+
   new(.mapper) {
     self.ram = repeat(2048, 0)
+    self.a12_irq = mapper.irq_on_a12
   }
 
   attach_cpu(c) {
@@ -24,15 +51,63 @@ class Bus {
     self.pad2 = p2
   }
 
+  # PPU を now まで進める（直前の命令までのサイクル）
+  sync_ppu() {
+    let n = self.now - self.ppu_at
+    if n > 0 {
+      self.ppu_at = self.now
+      self.ppu.run(n * 3)  # PPU は CPU の 3 倍速
+    }
+  }
+  # APU を now まで進める
+  sync_apu() {
+    let n = self.now - self.apu_at
+    if n > 0 {
+      self.apu_at = self.now
+      self.apu.run(n)
+    }
+  }
+  # IRQ 線と次の deadline を、いまの PPU / APU / マッパーの状態から求め直す。
+  # IRQ 線を変えうるアクセスのあとと、deadline で進めたあとに呼ぶ
+  refresh() {
+    let ppu = self.ppu
+    let apu = self.apu
+    if ppu == nil || apu == nil {
+      return  # CPU 単体のテストなど。run_frame を使わないので catch-up も要らない
+    }
+    self.irq_line = apu.irq_pending() || self.mapper.irq_pending()
+    self.deadline = Math.min(
+      self.ppu_at + ppu.cycles_to_event(self.a12_irq),
+      self.apu_at + apu.cycles_to_event(),
+    )
+  }
+  # PPU と APU を両方 now まで進め、IRQ 線と deadline を求め直す
+  catch_up() {
+    self.sync_ppu()
+    self.sync_apu()
+    self.refresh()
+  }
+
   read(a) {
     if a < 0x2000 {
       return self.ram[a & 0x07FF]
     }
+    if a >= 0x8000 {
+      return self.mapper.cpu_read(a)  # PRG ROM（命令の読み出しはほとんどここ）。読み出しに副作用はない
+    }
     if a < 0x4000 {
-      return self.ppu.read(a)
+      self.sync_ppu()
+      let v = self.ppu.read(a)
+      if a & 7 == 7 {
+        self.refresh()  # $2007 の読み出しは A12 を動かす（MMC3 の IRQ）
+      }
+      return v
     }
     if a == 0x4015 && self.apu != nil {
-      return self.apu.read_status()
+      self.sync_apu()
+      let v = self.apu.read_status()  # フレーム IRQ が下りる
+      self.refresh()
+      return v
     }
     if a == 0x4016 {
       return self.pad1 != nil ? self.pad1.read() : 0
@@ -41,7 +116,7 @@ class Bus {
       return self.pad2 != nil ? self.pad2.read() : 0
     }
     if a >= 0x4020 {
-      return self.mapper.cpu_read(a)
+      return self.mapper.cpu_read(a)  # $6000-$7FFF の SRAM
     }
     0  # APU レジスタの未実装部分
   }
@@ -52,15 +127,22 @@ class Bus {
       return
     }
     if a < 0x4000 {
+      self.sync_ppu()
       self.ppu.write(a, v)
+      if a & 7 == 6 {
+        self.refresh()  # $2006 の 2 回目の書き込みは A12 を動かす（MMC3 の IRQ）
+      }
       return
     }
     if a <= 0x4013 && self.apu != nil {
+      self.sync_apu()
       self.apu.write(a, v)
+      self.refresh()  # DMC の IRQ・周期・残りバイト数が変わる
       return
     }
     if a == 0x4014 {
       # OAM DMA
+      self.sync_ppu()  # PPU は OAM と OAMADDR を使う
       let base = v << 8
       let ppu = self.ppu
       for i in 0..256 {
@@ -70,7 +152,9 @@ class Bus {
       return
     }
     if a == 0x4015 && self.apu != nil {
+      self.sync_apu()
       self.apu.write_status(v)
+      self.refresh()
       return
     }
     if a == 0x4016 {
@@ -84,12 +168,23 @@ class Bus {
     }
     if a == 0x4017 {
       if self.apu != nil {
-        self.apu.write_frame_counter(v)
+        self.sync_apu()
+        self.apu.write_frame_counter(v)  # フレームカウンタのイベントの時刻が変わる
+        self.refresh()
       }
       return
     }
-    if a >= 0x4020 {
+    if a >= 0x8000 {
+      # マッパーのレジスタ。CHR バンクとミラーリングは PPU が、PRG バンクは DMC
+      # （サンプルを PRG ROM から読む）が使い、IRQ 線も変わりうる
+      self.sync_ppu()
+      self.sync_apu()
       self.mapper.cpu_write(a, v)
+      self.refresh()
+      return
+    }
+    if a >= 0x4020 {
+      self.mapper.cpu_write(a, v)  # $6000-$7FFF の SRAM。PPU / APU には関係しない
     }
   }
 }

@@ -16,7 +16,7 @@ culebra build main.cul -o build/nes      # AOT コンパイル（1 分弱。以�
 ```
 
 `culebra --jit main.cul <rom>` でも動きます。ただし起動のたびに JIT コンパイルが走るので、動き出すまで数十秒かかります。
-`culebra main.cul <rom>`（バイトコード VM）は約 90 ms/フレームで、実速度には届きません。
+`culebra main.cul <rom>`（バイトコード VM）は約 50 ms/フレームで、実速度には届きません。
 
 | キー | 動作 |
 |---|---|
@@ -44,7 +44,7 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 |---|---|---|
 | `nes/cartridge.cul` | `cartridge.cpp` | iNES ローダ・ミラーリング定数 |
 | `nes/mapper*.cul` | `mapper*.cpp` | マッパー 5 種と生成関数 `create` |
-| `nes/bus.cul` | `bus.cpp` | CPU バス（RAM・PPU/APU レジスタ・OAM DMA・パッド） |
+| `nes/bus.cul` | `bus.cpp` | CPU バス（RAM・PPU/APU レジスタ・OAM DMA・パッド）と、PPU/APU をまとめて進める catch-up |
 | `nes/cpu.cul` | `cpu.cpp` `cpu_table.cpp` | 6502（非公式命令の一部を含む）と nestest 互換トレース |
 | `nes/ppu.cul` `nes/ppu_bus.cul` | `ppu.cpp` `ppu_bus.cpp` | 走査線精度の PPU（loopy・sprite 0 hit・色強調） |
 | `nes/palette.cul` | `ppu_palette.cpp` | 64 色パレットと色強調テーブル |
@@ -67,10 +67,13 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 
 エミュレーションの結果（CPU・PPU・APU の状態遷移）は C++ 版と同じです。違いは Culebra に合わせた実装の都合と、フロントエンドにあります。
 
-- **PPU と APU の実行単位。** C++ 版は `Ppu::step()` / `Apu::step_cpu_cycle()` を 1 クロックずつ呼びます。
-  Culebra ではフィールドアクセスやメソッド呼び出しが 1 回数 ns かかり、1 フレーム約 9 万ドットでは間に合いません。
+- **PPU と APU の実行単位。** C++ 版は `Ppu::step()` / `Apu::step_cpu_cycle()` を 1 クロックずつ呼び、CPU が 1 命令進むたびに PPU と APU をそのサイクル数だけ進めます。
+  Culebra ではフィールドアクセスやメソッド呼び出しが 1 回数 ns〜十数 ns かかるので、そのままでは間に合いません。
   そこで `PPU.run(n)` / `APU.run(n)` で n クロックをまとめて進めます。毎クロック変わる状態はローカル変数に持ち、最後にフィールドへ書き戻します。
-  結果は 1 クロックずつ進めた場合と同じです（下の照合と `tests/test_apu.cul` で確認）。
+  さらに `run(n)` を呼ぶのも 1 命令ごとではなく、必要になったときだけにします（catch-up。`nes/bus.cul`）。
+  必要になるのは、CPU が PPU・APU のレジスタやマッパーに触る直前と、NMI・IRQ・フレームの完成が起きうるサイクルを越えたときです。
+  1 命令ごとに呼んでいたときは、`run(n)` の準備（フィールドの読み書き）だけで 1 フレーム約 5 ms かかっていました。
+  結果は 1 クロックずつ・1 命令ずつ進めた場合と同じです（下の照合と `tests/test_apu.cul`・`tests/test_catchup.cul` で確認）。
 - **フレームバッファ。** C++ 版は ARGB を持ちます。こちらは「色番号 (0-63) | 強調ビット << 6」を持ち、表示時に 512 色のパレットで引きます（`palette.ARGB_TABLE`）。
   ARGB に直した値は C++ 版と一致します。
 - **音。** APU の非線形ミキサが作る 44.1kHz のサンプル列（`apu.capture_samples = true`）を、`Audio.PCM` でそのまま流して鳴らします。
@@ -82,6 +85,12 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
   tickが大きく遅れたとき（マシンが重いときなど）だけ、そのtickでフレームを余分に進めて追いつき、画面はそのぶんコマが飛びます。
   音を鳴らすのは窓があるときだけです。ヘッドレス実行はtickを待たずに全速で回し、1tickに1フレームずつ進めます。
   タイトルバーのfpsは画面を更新した回数（tick）です。
+- **WSL での描画。** WSL（WSLg）では、窓を開く前に OpenGL をソフトウェア描画（Mesa の llvmpipe）に切り替えます（`main.cul`）。
+  GPU 経路（Mesa の d3d12 ドライバ）だと、この環境では画面の更新（`Canvas.present`）1 回に約 11 ms の CPU を使い、エミュレーションと合わせると 1 フレームの 16.7 ms に収まりません。
+  256x240 の画を拡大して貼るだけなので、ソフトウェア描画なら約 0.6 ms で済みます。
+  `LIBGL_ALWAYS_SOFTWARE=0` を付けて起動すると GPU で描きます。
+  なお WSLg では、画面にまれに黒い線がちらつきます。
+  GPU 経路でもソフトウェア描画でも、Xwayland を通さず Wayland に直接描いても（`SDL_VIDEO_DRIVER=wayland`）同じように出るので、WSLg の表示経路（Windows 側への転送）の問題と考えられます。
 - **パターンテーブル表示。** C++ 版は別ウィンドウに縦 2 枚で出します。Canvas はウィンドウが 1 枚なので、$0000 と $1000 を横に並べて画面上部に重ねます。
 - **セーブステートの形式。** 同じ順序で状態を流しますが、C++ 版の構造体をそのまま書き出す形式とは互換性がありません。
 - **ROM の大きさを超えるバンク番号。** どのマッパーも、ROM（CHR RAM 型なら RAM）の大きさで折り返します。
@@ -105,11 +114,11 @@ CULEBRA_CANVAS_HEADLESS=1 ./build/nes roms/01-basics.nes --frames 60 --shot out.
 
 確認した内容は次のとおりです。
 
-- `culebra test tests`で77件のテストが通ります（nestestログ8991行の一致、blarggテストの合格（MMC3の`1-clocking`を含む）、C++版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU高速版と1サイクル版の一致、音声出力段の受け渡しと追従、各マッパーとコントローラ）。
+- `culebra test tests`で86件のテストが通ります（nestestログ8991行の一致、blarggテストの合格（MMC3の`1-clocking`を含む）、C++版と同じ画面ハッシュ・音声サンプル、セーブステートの往復、APU高速版と1サイクル版の一致、catch-upと1命令ずつ進めた場合の一致（MMC3・DMC・フレームカウンタのIRQを鳴らし続ける小さなROMを含む）、音声出力段の受け渡しと追従、各マッパーとコントローラ）。
 - `tools/frame_dump.cul` で上記 9 本の ROM を 120〜600 フレーム回しました。すべてのフレームで、画面ハッシュと音声サンプル数が C++ 版と一致しています。
 - `official_only.nes`（MMC1、1855 フレーム）は「All 16 tests passed」になります。
-- AOT ビルドの速度は、この環境（WSL2、Culebra 0.7.0-234）でエミュレーション本体が約 9 ms/フレーム、音声生成・巻き戻し用スナップショット・描画を含めたヘッドレス実行で約 12 ms/フレームです（60fps の 1 フレーム 16.7 ms に収まります）。
-- WSLg のウィンドウで起動と描画を確認しました。
+- AOT ビルドの速度は、この環境（WSL2、Culebra 0.7.0-234）でエミュレーション本体が約 4 ms/フレーム、巻き戻し用スナップショット・描画を含めたヘッドレス実行で約 5 ms/フレームです。
+- WSLg のウィンドウでは、音声生成・スナップショット・描画・画面の更新を含めて 1 tick 約 7 ms で、`spritecans` と `official_only` が 60.1 fps で動きます（60fps の 1 フレーム 16.7 ms に収まります）。
 
 ## 既知の制限（C++ 版と共通）
 

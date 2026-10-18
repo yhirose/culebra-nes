@@ -827,6 +827,22 @@ class APU {
     }
   }
 
+  # IRQ 線が上がりうる次のサイクルまでの CPU サイクル数（Bus の catch-up の
+  # deadline）。フレーム IRQ はフレームカウンタのイベントでしか立たないので、
+  # 次のイベント（どのイベントでも）まで。DMC の IRQ は最後の 1 バイトを読んだ
+  # ときに立つ。読むのはタイマが 0 になったとき（timer + 1 サイクル後と、
+  # 以後 timer_period + 1 サイクルごと）に 1 回までなので、残りのバイトを
+  # 全部読むには少なくともこれだけかかる。
+  cycles_to_event() {
+    let next = self.next_frame_event()
+    mut k = next > 0 ? next - self.frame_step_cycle : 1 << 40
+    let d = self.dmc
+    if d.irq_enable && !d.loop && d.bytes_left > 0 {
+      k = Math.min(k, d.timer + 1 + (d.bytes_left - 1) * (d.timer_period + 1))
+    }
+    k
+  }
+
   # 実機相当の非線形ミキサ（NESdev wiki の実測式）
   mix_sample() {
     mut p = 0.0

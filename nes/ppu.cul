@@ -141,6 +141,29 @@ class PPU {
     false
   }
 
+  # いまの位置から、CPU に知らせる出来事が起きるドットを処理し終えるまでの
+  # CPU サイクル数（Bus の catch-up の deadline）。出来事は VBlank の開始
+  # （241 ライン dot 1。NMI とフレームの完成）と、a12 なら走査線ごとの
+  # パターンのフェッチ区間の切り替え（dot 257 / 321。MMC3 が IRQ を数える
+  # A12 の立ち上がり）。後者は描画中の走査線でしか起きないが、早めに
+  # 進めるぶんには結果が変わらないので、どの走査線でも出来事として扱う。
+  cycles_to_event(a12) {
+    mut k = 241 * 341 + 1 - (self.scanline * 341 + self.dot)  # あと何ドット先か
+    if k < 0 {
+      k += 262 * 341
+    }
+    if a12 {
+      let d = self.dot
+      let ka = cond {
+        d <= 257 => 257 - d,
+        d <= 321 => 321 - d,
+        _ => 341 - d + 257,
+      }
+      k = Math.min(k, ka)
+    }
+    (k + 3) / 3  # その k+1 ドット目までを含む CPU サイクル数（切り上げ）
+  }
+
   # フレームバッファを ARGB（0xAARRGGBB）の配列で返す
   framebuffer() {
     let table = palette.ARGB_TABLE

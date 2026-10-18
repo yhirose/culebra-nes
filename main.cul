@@ -153,6 +153,16 @@ let audio = audio_out.AudioOut(
 # あれば）。ヘッドレス実行は待たずに全速で回す。そこで音に合わせてフレームを余分に
 # 進めると、進むフレーム数が実行ごとに変わってしまう（--shot の結果が揃わない）。
 # 窓があるかは窓を開くまで分からないので、Canvas.run より先に開く。
+#
+# WSL（WSLg）では、窓を開く前に OpenGL をソフトウェア描画（Mesa の llvmpipe）に
+# 切り替える。GPU 経路（Mesa の d3d12 ドライバ）だと画面の更新（Canvas.present）
+# 1 回に約 11ms の CPU を使い、エミュレーションと合わせて 1 フレームの 16.7ms を
+# 超えてしまう（45〜50fps に落ちる）。256x240 の画を拡大して貼るだけなので、
+# ソフトウェア描画なら約 0.6ms で済む。LIBGL_ALWAYS_SOFTWARE=0 を指定して
+# 起動すれば GPU で描く。
+if Sys.env('WSL_DISTRO_NAME') != '' && Sys.env('LIBGL_ALWAYS_SOFTWARE') == '' {
+  Sys.set_env('LIBGL_ALWAYS_SOFTWARE', '1')
+}
 Canvas.title('NES')
 Canvas.init(system.WIDTH, system.HEIGHT)
 let windowed = Canvas.can_quit()

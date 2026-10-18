@@ -3,6 +3,7 @@
 import cart from './cartridge.cul'
 
 class NROM {
+  irq_on_a12: Bool = false  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
   new(.c) {
     # PRG 16KB のカートは prg_mask で $C000- を $8000- のミラーにする
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
@@ -11,15 +12,12 @@ class NROM {
     self.chr_writable = c.chr_rom.empty()
   }
 
+  # 命令の読み出しはほとんど PRG ROM なので、先に判定する
   cpu_read(a) {
-    let s = cart.sram_read(self.c, a)  # カートリッジ上のセーブ/ワーク RAM
-    if s != nil {
-      return s
-    }
     if a >= 0x8000 {
       return self.c.prg_rom[a - 0x8000 & self.prg_mask]  # バンク切替なしの素通しマップ
     }
-    0
+    cart.sram_read(self.c, a) ?? 0  # カートリッジ上のセーブ/ワーク RAM
   }
   cpu_write(a, v) {
     cart.sram_write(self.c, a, v)  # 書けるのは SRAM だけ（ROM への write は無視）

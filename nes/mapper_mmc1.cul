@@ -3,8 +3,9 @@
 import cart from './cartridge.cul'
 
 class MMC1 {
-  sr: Long = 0x10    # 0x10 = 5 回計数用の番兵 bit
-  ctrl: Long = 0x0C  # 電源オン時は mode 3 (下位切替/上位固定)
+  irq_on_a12: Bool = false  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
+  sr: Long = 0x10           # 0x10 = 5 回計数用の番兵 bit
+  ctrl: Long = 0x0C         # 電源オン時は mode 3 (下位切替/上位固定)
   chr0: Long = 0
   chr1: Long = 0
   prg: Long = 0
@@ -21,16 +22,13 @@ class MMC1 {
     self.remap()
   }
 
+  # 命令の読み出しはほとんど PRG ROM なので、先に判定する
   cpu_read(a) {
-    let s = cart.sram_read(self.c, a)  # カートリッジ上のセーブ/ワーク RAM
-    if s != nil {
-      return s
-    }
     if a >= 0x8000 {
       let base = a < 0xC000 ? self.prg_lo : self.prg_hi  # モード依存の変換は remap に集約
       return self.c.prg_rom[base + (a & 0x3FFF)]
     }
-    0
+    cart.sram_read(self.c, a) ?? 0  # カートリッジ上のセーブ/ワーク RAM
   }
 
   cpu_write(a, v) {

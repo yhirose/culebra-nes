@@ -2,8 +2,8 @@
 #
 # C++ 版は抽象クラス Mapper を継承するが、Culebra ではどのマッパーも同じ
 # メソッド群（cpu_read / cpu_write / ppu_read / ppu_write / mirroring /
-# irq_pending / clear_irq / serialize / deserialize）を持つダックタイピングで
-# 同じ役割を果たす。
+# irq_pending / clear_irq / ppu_a12 / serialize / deserialize）とフィールド
+# irq_on_a12 を持つダックタイピングで同じ役割を果たす。
 
 import nrom from './mapper_nrom.cul'
 import mmc1 from './mapper_mmc1.cul'

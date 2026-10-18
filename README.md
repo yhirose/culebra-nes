@@ -10,10 +10,11 @@ SDL2 の代わりに、Culebra 標準の `Canvas` を使います。
 
 ```sh
 culebra tools/fetch_roms.cul             # テスト用 ROM を roms/ に取得（初回のみ。下記）
-mkdir -p build
-culebra build main.cul -o build/nes      # AOT コンパイル（1 分弱。以後は即起動・フルスピード）
+just build                               # build/nes に AOT コンパイル（1 分弱。以後は即起動・フルスピード）
 ./build/nes roms/spritecans.nes
 ```
+
+[just](https://just.systems)が無ければ、`just build`の代わりに`mkdir -p build && culebra build main.cul -o build/nes`を実行します。
 
 `culebra --jit main.cul <rom>` でも動きます。ただし起動のたびに JIT コンパイルが走るので、動き出すまで数十秒かかります。
 `culebra main.cul <rom>`（バイトコード VM）は約 50 ms/フレームで、実速度には届きません。

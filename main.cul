@@ -4,8 +4,8 @@
 # tick を呼び、tick の中で「入力 → フレーム実行（ふつう 1 フレーム。音が途切れそうなら
 # 余分に進める。できた音もここで渡す）→ 描画 → 次の tick の時刻まで待つ」を 1 周する。
 #
-#   culebra build main.cul -o build/nes && ./build/nes roms/spritecans.nes   # おすすめ（先に mkdir build）
-#   culebra --jit main.cul roms/spritecans.nes                               # 起動に数十秒かかる
+#   just build && ./build/nes roms/spritecans.nes   # おすすめ
+#   culebra --jit main.cul roms/spritecans.nes      # 起動に数十秒かかる
 #
 # 操作:
 #   矢印キー = 十字キー / Z = A / X = B / Enter = START / Space = SELECT

@@ -5,7 +5,7 @@ import cart from './cartridge.cul'
 class CNROM {
   irq_on_a12: Bool = false  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
   chr_bank: Long = 0        # $0000-$1FFF に映す CHR 8KB バンク
-  new(.c) {
+  new(@c) {
     # PRG は NROM と同じ固定マップ（16KB カートはミラー）
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
     self.chr = cart.chr_store(c)

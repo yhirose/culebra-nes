@@ -4,7 +4,7 @@ import cart from './cartridge.cul'
 
 class NROM {
   irq_on_a12: Bool = false  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
-  new(.c) {
+  new(@c) {
     # PRG 16KB のカートは prg_mask で $C000- を $8000- のミラーにする
     self.prg_mask = c.prg_rom.size() == 0x4000 ? 0x3FFF : 0x7FFF
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM

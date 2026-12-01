@@ -31,7 +31,7 @@ let MAX_BLOCKS = 4
 class AudioOut {
   # stream はモノラルのストリーム（Audio.PCM）で、needed() / push(samples) / submit()
   # を使う。device_rate はそのサンプルレート。clock() は秒単位の時刻（Time.monotonic）
-  new(.stream, .block: Long, .device_rate: Long, .clock) {
+  new(@stream, @block: Long, @device_rate: Long, @clock) {
     self.queue = []                                            # まだストリームへ渡していないサンプル
     self.level = to_float(self.block)                          # queue の長さのならし値
     self.block_secs = self.block / to_float(self.device_rate)  # 1 ブロックを鳴らす秒数

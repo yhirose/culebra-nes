@@ -192,7 +192,7 @@ class Pulse {
   sweep_shift: Long = 0
   sweep_div: Long = 0
 
-  new(.channel_two: Bool) {}  # pulse2 は sweep negate 時の +1 補正がない
+  new(@channel_two: Bool) {}  # pulse2 は sweep negate 時の +1 補正がない
 
   # CPU 2 クロックに 1 回：波形を進める
   clock_timer() {
@@ -573,7 +573,7 @@ class APU {
   noise: Noise
   dmc: DMC
 
-  new(.bus) {
+  new(@bus) {
     self.pulse1 = Pulse(false)
     self.pulse2 = Pulse(true)
     self.triangle = Triangle()

@@ -16,7 +16,7 @@ class MMC3 {
   irq_pend: Bool = false
   last_a12: Bool = false
 
-  new(.c) {
+  new(@c) {
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
     self.prg_banks = c.prg_rom.size() / 0x2000
     self.chr = cart.chr_store(c)

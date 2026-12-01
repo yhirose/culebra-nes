@@ -79,7 +79,7 @@ let OP_TABLE = [
 ]
 
 # nestest.log 互換のプレフィックス判定用: 非公式 NOP / SBC ($EB) スロット
-let UNOFFICIAL_OPS = {
+let UNOFFICIAL_OPS = Set(
   0x04,
   0x0C,
   0x14,
@@ -104,7 +104,7 @@ let UNOFFICIAL_OPS = {
   0xFA,
   0xFC,
   0xEB,
-}
+)
 
 # 命令のバイト数（トレース用）
 let AM_BYTES = {
@@ -122,7 +122,7 @@ let AM_BYTES = {
   izy: 2,
 }
 
-let BRANCHES = {'BCC', 'BCS', 'BNE', 'BEQ', 'BPL', 'BMI', 'BVC', 'BVS'}
+let BRANCHES = Set('BCC', 'BCS', 'BNE', 'BEQ', 'BPL', 'BMI', 'BVC', 'BVS')
 
 # 表の命令名 → トレースに出すニーモニック（`*` は非公式命令）
 fn mnemonic(name) {
@@ -163,7 +163,7 @@ class CPU {
   tracing: Bool = false
   last_trace = nil
 
-  new(.bus) {
+  new(@bus) {
     # 表の名前を、この CPU に束縛したメソッドへ引き当てる（self.LDA のように括弧を付けずに
     # 読むと、self を束縛したメソッドが値として得られる。ラムダで包むより呼び出しが 1 段少ない）
     let ops = {

@@ -5,7 +5,7 @@ import cart from './cartridge.cul'
 class UxROM {
   irq_on_a12: Bool = false  # PPU の A12 で IRQ を数えるか（Bus の catch-up が見る）
   bank: Long = 0            # $8000- 窓に映すバンク番号
-  new(.c) {
+  new(@c) {
     self.banks = c.prg_rom.size() / 0x4000  # PRG 16KB バンク総数
     self.chr = cart.chr_store(c)            # UxROM は通常 CHR RAM 型
     self.chr_writable = c.chr_rom.empty()

@@ -9,7 +9,7 @@ let FRAME = 734        # 1 フレームぶんのサンプル数（≈ 733.8）�
 
 # Audio.PCM の代役。block フレームのブロック 2 つを持ち、play(n) で n フレーム鳴らす。
 class FakeStream {
-  new(.block, .keep: Bool = false) {
+  new(@block, @keep: Bool = false) {
     self.pending = []    # push 済みで submit 前のサンプル
     self.buffered = 0    # 受け取って、まだ鳴らしていないフレーム数
     self.taken = []      # 受け取ったサンプル（順番どおり。keep のときだけ残す）
@@ -50,7 +50,7 @@ class FakeStream {
 # かかり、tick の間隔は 1/tick_hz（それより時間がかかれば、かかっただけ）。
 # その間もデバイスは、自分の時計どおりに音を鳴らす。
 class Loop {
-  new(.cost: Float = 0.009, .overhead: Float = 0.003) {
+  new(@cost: Float = 0.009, @overhead: Float = 0.003) {
     let clock = {mut now: 0.0}
     self.clock = clock
     self.to_play = 0.0

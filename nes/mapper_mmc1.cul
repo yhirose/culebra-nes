@@ -13,7 +13,7 @@ class MMC1 {
   prg_hi: Long = 0  # $C000- の 16KB 窓
   chr_lo: Long = 0  # $0000- の 4KB 窓が指す CHR 内オフセット
   chr_hi: Long = 0  # $1000- の 4KB 窓
-  new(.c) {
+  new(@c) {
     c.sram = repeat(8 * 1024, 0)  # $6000-$7FFF のセーブ/ワーク RAM
     self.chr = cart.chr_store(c)
     self.chr_writable = c.chr_rom.empty()

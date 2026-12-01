@@ -32,7 +32,7 @@ class Bus {
   irq_line: Bool = false  # APU かマッパーの IRQ 線が上がっているか
   a12_irq: Bool = false   # マッパーが PPU の A12 で IRQ を数えるか（MMC3）
 
-  new(.mapper) {
+  new(@mapper) {
     self.ram = repeat(2048, 0)
     self.a12_irq = mapper.irq_on_a12
   }

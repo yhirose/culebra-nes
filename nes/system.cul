@@ -22,7 +22,7 @@ let MAGIC = 0x53454E4D  # 'MNES'
 let VERSION = 1
 
 class System {
-  new(.rom_path) {
+  new(@rom_path) {
     self.cart = cart_mod.load_ines(rom_path)
     self.mapper = mapper_mod.create(self.cart)
     self.pad1 = controller.Controller()

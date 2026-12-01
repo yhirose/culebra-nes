@@ -9,7 +9,7 @@ import cart from './cartridge.cul'
 
 class PPUBus {
   nt_mirroring: Long = -1  # nt_base を計算したときのミラーリング
-  new(.mapper) {
+  new(@mapper) {
     self.vram = repeat(2048, 0)  # ネームテーブル 2KB
     self.pal = repeat(32, 0)
     self.nt_base = [0, 0, 0, 0]
